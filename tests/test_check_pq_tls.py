@@ -583,6 +583,8 @@ class RunInstalls(unittest.TestCase):
             "pip-sync requirements.txt 2>/dev/null | tail -5",
             "pip install 'grpcio>=1.83' 1>/dev/null",
             "pip install 'grpcio>=1.83' &>/dev/null",
+            "uv pip sync requirements.txt > >(tee log)",  # a redirect's target
+            "pip install grpcio==1.83>/dev/null",  # the 83 is not an fd
         ):
             with self.subTest(run=run):
                 self.assertEqual(self.problems(run), [])
@@ -614,6 +616,10 @@ class RunInstalls(unittest.TestCase):
             ("uv pip install -r requirements.txt -b bc.txt", True),
             ("pip install -r <(echo grpcio==1.82)", True),  # a process substitution
             ("uv pip sync <(echo grpcio==1.82)", True),
+            ("pip install -r 2 >/dev/null", True),  # bash passes the file `2`
+            ("pip install -r $(echo deps.txt)", True),  # a command substitution
+            ('pip install --requirement="$(ls requirements.txt)"', True),
+            ("pip install -r $REQS_FILE", False),  # a variable: see Known limits
             ("uv pip install --requirements requirements.txt", False),
             ("uv pip install -r requirements.txt --overrides constraints.txt", False),
             ("uv pip install --system -qr deps.txt", True),
@@ -692,6 +698,10 @@ class RunInstalls(unittest.TestCase):
             "pip install -q 2>&1 grpcio==1.82",
             "pip install >&2 grpcio==1.82",
             "pip install --no-cache-dir &>/dev/null grpcio==1.82 | tee log",
+            # a spaced number is an argument, not an fd: it stays the value
+            "pip install -t 2 &>/dev/null grpcio==1.82",
+            "pip install --python-version 3 >/dev/null grpcio==1.82",
+            "pip install -i 2 >&2 grpcio==1.82",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -700,7 +710,7 @@ class RunInstalls(unittest.TestCase):
                 )
 
     def test_a_file_option_with_no_file_is_refused(self):
-        for run in ("pip install -r", "pip install -r 2 >/dev/null"):
+        for run in ("pip install -r", "pip install -r 2>/dev/null"):
             with self.subTest(run=run):
                 problems = self.problems(run)
                 self.assertEqual(len(problems), 1, problems)

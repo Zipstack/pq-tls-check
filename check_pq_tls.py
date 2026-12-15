@@ -56,7 +56,9 @@ Known limits:
 - Rule 3 is built to catch mistakes. A Dockerfile written to hide an install
   (a script file it runs, `eval`, encoded text) can get past it, and so can
   `ONBUILD RUN`, `uv add`, `pipenv install` and `poetry install`. Rule 2
-  reads `uv.lock`, but not `poetry.lock` or `Pipfile.lock`.
+  reads `uv.lock`, but not `poetry.lock` or `Pipfile.lock`. Its parser reads
+  text glued after a `$(...)` as a word of its own, so an install word glued
+  there (`/opt/$(id -u)-e x`) can be misread.
 - Dockerfile heredocs (`RUN <<EOT ... EOT`) are not parsed: a body line that
   looks like an instruction is read as one. That can refuse a Dockerfile that
   is fine, or let a later `FROM` go unchecked by taking it for a stage that a
@@ -523,6 +525,10 @@ _FILE_OPTIONS = {
 }
 
 
+# An fd number glued to a redirect operator: the 2 of `2>&1`, not of `x 2 >f`.
+_GLUED_FD = re.compile(r"(?<![^\s;&|()<>])\d+(?=[<>])")
+
+
 class _Unparsed(Exception):
     """A RUN this check cannot split into commands."""
 
@@ -532,14 +538,17 @@ def _commands(run: str) -> list[list[str]]:
 
     A redirect target is kept as a command of its own, so a here-string
     (`sh <<< "pip install x"`) is still scanned for an install, and the fd
-    number of a redirect (the 2 of `2>&1`) is dropped. A redirect operator
+    number glued to a redirect (the 2 of `2>&1`) is dropped. A redirect operator
     (`>&`, `&>`, `>>`) is read whole, so it does not end the command. An
     unquoted `$(...)`, and a process substitution `<(...)`, is read as a
     command of its own and stands as the word `$(...)` or `<(...)` in the
     command around it, so `pip install -t $(pwd)/lib x` still reads `x`. Text
-    glued after the `)` (`/lib`) becomes a word of its own.
+    glued after the `)` (`/lib`) becomes a word of its own (see Known limits).
     """
-    lexer = shlex.shlex(run.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    # shlex reads `2>` and `2 >` alike, so drop an fd number while it is still
+    # glued to its operator; a spaced `2` is an argument.
+    run = _GLUED_FD.sub("", run.replace("\n", " ; "))
+    lexer = shlex.shlex(run, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
@@ -563,13 +572,12 @@ def _commands(run: str) -> list[list[str]]:
         while i < len(token):
             char = token[i]
             if char in "<>" or token[i : i + 2] == "&>":
-                if current and current[-1].isdigit():
-                    current.pop()  # the fd number of `2>&1`
                 i += 1
                 while i < len(token) and token[i] in "<>&|":
                     i += 1  # the rest of the operator: `>&`, `>>`, `<<<`
                 if token[i : i + 1] == "(":  # `<(...)`: read the inside on its own
-                    stack.append(("<(", current))
+                    # `> >(tee log)`: the redirect's target, not an argument
+                    stack.append((">" if redirect_target else "<(", current))
                     current = []
                     redirect_target = False
                     i += 1
@@ -592,7 +600,7 @@ def _commands(run: str) -> list[list[str]]:
                     kind, current = entry
                     if kind == "$(":
                         current[-1] = current[-1][:-1] + "$(...)"
-                    else:
+                    elif kind == "<(":
                         current.append("<(...)")
     if current:
         commands.append(current)
@@ -819,6 +827,11 @@ def _install_args_problems(
 def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
     name = os.path.basename(path)
+    if "$(" in path:  # a backtick fails the name check below
+        return [
+            f"{source} installs from '{path}' ({option}), a command substitution, "
+            "which this check does not read: name the file."
+        ]
     if path == "-" or "$" in path:
         return []  # stdin or a variable: see Known limits
     if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):

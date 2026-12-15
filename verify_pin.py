@@ -69,6 +69,20 @@ def _rate_limited(exc: urllib.error.HTTPError) -> bool:
     )
 
 
+def _says_rate_limited(exc: urllib.error.HTTPError) -> bool:
+    """A 403 whose body names a rate limit.
+
+    A secondary rate limit can come with neither Retry-After nor
+    X-RateLimit-Remaining, and GitHub then asks for a wait of at least a
+    minute.
+    """
+    try:
+        body = exc.read(4096)
+    except (OSError, http.client.HTTPException):
+        return False
+    return b"rate limit" in (body or b"").lower()
+
+
 def _wait(exc: urllib.error.HTTPError | None, attempt: int) -> float | None:
     """Seconds before the next attempt, or None when waiting cannot help.
 
@@ -88,8 +102,9 @@ def fetch_json(url: str, token: str) -> dict:
     """GET a JSON object from the GitHub API, retrying transient failures.
 
     Raises Refused for an answer that settles it (a 4xx other than a rate
-    limit, a body that is not a JSON object) and Unconfirmed when no answer
-    could be had.
+    limit, a JSON body that is not an object) and Unconfirmed when no answer
+    could be had. A body that does not parse as JSON is retried like a
+    dropped connection.
     """
     if not url.startswith("https://"):
         raise Refused(f"refusing a non-https API URL: {url}")
@@ -111,6 +126,10 @@ def fetch_json(url: str, token: str) -> dict:
                 last = f"GitHub API rate limit hit ({exc.code})"
             elif exc.code >= 500:
                 last = f"GitHub API answered {exc.code}"
+            elif exc.code == 403 and _says_rate_limited(exc):
+                raise Unconfirmed(
+                    f"GitHub API secondary rate limit hit (403) for {url}"
+                ) from exc
             else:
                 raise Refused(f"GitHub API answered {exc.code} for {url}") from exc
             http_error = exc

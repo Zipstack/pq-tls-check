@@ -180,6 +180,27 @@ class FetchJson(unittest.TestCase):
                 v.fetch_json("https://api/x", "")
         self.assertEqual(m.call_count, 1)
 
+    def test_403_naming_a_rate_limit_is_unconfirmed_at_once(self):
+        body = b'{"message": "You have exceeded a secondary rate limit."}'
+        error = urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(body))
+        with mock.patch.object(v.urllib.request, "urlopen", side_effect=error) as m:
+            with self.assertRaisesRegex(v.Unconfirmed, "secondary rate limit"):
+                v.fetch_json("https://api/x", "")
+        self.assertEqual(m.call_count, 1)
+
+    def test_404_naming_a_rate_limit_is_still_refused(self):
+        error = urllib.error.HTTPError("u", 404, "x", {}, io.BytesIO(b"rate limit"))
+        with mock.patch.object(v.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(v.Refused):
+                v.fetch_json("https://api/x", "")
+
+    def test_403_with_another_message_is_refused(self):
+        body = b'{"message": "Resource not accessible by integration"}'
+        error = urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(body))
+        with mock.patch.object(v.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaisesRegex(v.Refused, "answered 403"):
+                v.fetch_json("https://api/x", "")
+
     def test_errors_while_reading_the_body_are_retried(self):
         for exc in (
             http.client.RemoteDisconnected("closed"),

@@ -24,11 +24,12 @@ Three rules, checked over every file git tracks under the repository root:
    shell or exec form, after BuildKit flags such as `--mount`, with pip's
    global options, and behind `VAR=value`, `sudo`, `env`, `if`, `then`, `do`
    and the like) is held to the same floors: each package it names must meet
-   its floor, and each `-r` or `-c` file must be one rule 2 reads. Every
-   `pip ... install` in the RUN's text must be one the check reads as a
-   command: one it cannot read (`echo pip install x`, `xargs pip install`,
-   `sh -c "pip install x"`, a backtick or a `$(...)`) is refused rather than
-   passed. So is a floor package whose version is a shell variable.
+   its floor, and each `-r` or `-c` file must be one rule 2 reads. A command
+   whose words hold `pip ... install` must be an install the check reads:
+   one it cannot read (`echo pip install x`, `xargs pip install`, a
+   shell-form `sh -c "pip install x"`, a backtick or a `$(...)`) is refused
+   rather than passed. So is a floor package whose version is a shell
+   variable.
 
 Known limits:
 - Rule 1 checks images whose name (the last part of the path) is `python`,
@@ -390,14 +391,19 @@ _WRAPPERS = {
     "if", "elif", "then", "else", "while", "until", "do",
 }  # fmt: skip
 # Wrapper options whose value is the next word: `nice -n 5`, `sudo -u app`.
-_WRAPPER_VALUE_OPTIONS = {"-n", "-u", "-g", "-f", "-o", "-C"}
+_WRAPPER_VALUE_OPTIONS = {
+    "nice": {"-n"},
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"},
+    "env": {"-u", "-C", "-S"},
+    "time": {"-f", "-o"},
+}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _PIP = re.compile(r"pip[\d.]*")
 _PYTHON = re.compile(r"python[\d.]*")
 _SHELLS = {"sh", "bash", "dash", "ash"}
 _BUILDKIT_FLAG = re.compile(r"\s*--[a-z-]+=\S*")
-# `pip ... install` or `pip ... sync` anywhere in a command's text, as separate
-# words. Every one must be an install the parser read, or the RUN is refused.
+# `pip ... install` or `pip ... sync` in a command's text, as separate words.
+# A command that matches but is not an install the parser read is refused.
 _LOOSE_INSTALL = re.compile(
     r"(?<![\w.=-])pip[\d.]*\b[^;&|\n]*?(?:^|(?<=[\s\"',\[]))(?:install|sync)(?![\w.-])"
 )
@@ -556,16 +562,18 @@ def _install_at(words: list[str], i: int) -> tuple[int, str] | None:
 def _command_start(words: list[str]) -> int:
     """Skip `VAR=value` words, wrappers such as `env` or `then`, and their options."""
     i = 0
+    wrapper = None
     while i < len(words):
         word = words[i]
-        if word in _WRAPPERS or _ASSIGNMENT.match(word):
+        if word in _WRAPPERS:
+            wrapper = word
             i += 1
-        elif word.startswith("-") and i and words[i - 1] in _WRAPPERS:
-            i += 1  # an option of the wrapper, such as `env -i`
-        elif (
-            i > 1 and words[i - 1] in _WRAPPER_VALUE_OPTIONS and words[i - 2] in _WRAPPERS
-        ):
-            i += 1  # the value of one, such as the 5 of `nice -n 5`
+        elif _ASSIGNMENT.match(word):
+            i += 1
+        elif word.startswith("-") and wrapper:
+            # An option of the wrapper (`env -i`), and the value of one that
+            # takes it (the 5 of `nice -n 5`).
+            i += 2 if word in _WRAPPER_VALUE_OPTIONS.get(wrapper, ()) else 1
         else:
             break
     return i
@@ -575,8 +583,8 @@ def install_problems(run: str) -> list[str]:
     """Why a RUN instruction's package installs miss a floor (rule 3).
 
     An install the check can see but cannot read is refused, never passed:
-    every `pip ... install` (or `sync`) in the RUN's text must be one that the
-    parser read as a command.
+    each command whose words hold `pip ... install` (or `sync`) must be an
+    install the parser read.
     """
     while match := _BUILDKIT_FLAG.match(run):  # RUN --mount=... --network=...
         run = run[match.end() :]
@@ -603,16 +611,17 @@ def install_problems(run: str) -> list[str]:
                 "cannot be checked. Balance its quotes."
             ]
     problems = []
-    read = 0
+    unreadable = False
     for words in commands:
         start = _command_start(words)
         found = _install_at(words, start) if start < len(words) else None
         if found is None:
+            # `sh -c "pip install x"`, `echo pip install x`, `xargs pip install`
+            unreadable = unreadable or bool(_LOOSE_INSTALL.search(" ".join(words)))
             continue
-        read += 1
         args, subcommand = found
         problems.extend(_install_args_problems(words[args:], subcommand))
-    if read < len(_LOOSE_INSTALL.findall(run)):
+    if unreadable:
         problems.append(
             f"RUN '{run}' installs packages in a form this check cannot read (after "
             "another command, in a quoted string, a backtick or a `$(...)`). Run it "
@@ -631,6 +640,11 @@ def _option_value(word: str) -> tuple[str, str | None] | None:
     """
     if word.startswith("--"):
         option, eq, value = word.partition("=")
+        for full in ("--requirement", "--constraint"):
+            # pip takes a unique prefix of a long option: `--requirem f`. One
+            # that is not unique is an error in pip, so reading it is safe.
+            if len(option) > 3 and full.startswith(option):
+                option = full
         if option in _VALUE_OPTIONS:
             return option, value if eq else None
         return None
@@ -645,6 +659,7 @@ def _install_args_problems(
 ) -> list[str]:
     problems = []
     take_value = None
+    substituted = False
     for word in words:
         if take_value is not None:
             if take_value in _FILE_OPTIONS:
@@ -665,28 +680,32 @@ def _install_args_problems(
             problems.extend(_install_file_problem("sync", word, source))
             continue
         if "$(" in word or "`" in word or word.endswith("$"):
-            problems.append(
-                "RUN passes a `$(...)` or backtick command substitution to the "
-                "install, so the packages it names cannot be checked. List them, or "
-                "install from a requirements file."
-            )
+            if not substituted:  # one substitution can span several words
+                problems.append(
+                    f"{source} passes a `$(...)` or backtick command substitution "
+                    "to the install, so the packages it names cannot be checked. "
+                    "List them, or install from a requirements file."
+                )
+            substituted = True
             continue
         match = _REQ.match(word)
         name = normalise(match.group(1)) if match else ""
         if "$" in word:
             if name in FLOORS:
                 problems.append(
-                    f"RUN installs '{word}': the {name} version comes from a variable, "
-                    f"so it cannot be checked against its floor {FLOORS[name][0]}. "
-                    "Write the version in the RUN."
+                    f"{source} installs '{word}': the {name} version comes from a "
+                    f"variable, so it cannot be checked against its floor "
+                    f"{FLOORS[name][0]}. Write the version out."
                 )
             continue  # any other variable: see Known limits
         direct_url = match and match.group(2).lstrip().startswith("@")
         if word.startswith(".") or ("/" in word and not direct_url):
             continue  # a path or a URL: see Known limits
         problem = _requirement_problem(word)
-        if problem:
+        if problem and source == "RUN":
             problems.append(f"RUN installs a package after the lock: {problem}")
+        elif problem:
+            problems.append(problem)
     return problems
 
 
@@ -810,27 +829,33 @@ def _poetry_dependencies(data: dict) -> Iterator[tuple[str, object]]:
 def _poetry_problem(name: str, spec: object) -> str | None:
     """Why a Poetry constraint does not hold a FLOORS package at or above its floor.
 
-    A constraint is a string or a table's `version`; each comma-separated
-    clause that is a bare version or starts with `^`, `~`, `~=`, `>=` or `==`
-    sets a lower bound. One with no such clause (`*`, `<2`) is refused: its
-    lower bound cannot be read.
+    A constraint is a string or a table's `version`. Poetry reads `||` (or
+    `|`) as "or" and a comma as "and", so each `||` branch must hold the
+    floor: one of its comma-separated clauses that is a bare version or starts
+    with `^`, `~`, `~=`, `>=` or `==` must set a lower bound at or above it. A
+    branch with no such clause (`*`, `<2`) is refused: its lower bound cannot
+    be read.
     """
     name = normalise(name)
     if name not in FLOORS:
         return None
     floor, why = FLOORS[name]
-    if isinstance(spec, dict):
-        spec = spec.get("version")
-    bounds = []  # each clause that sets a lower bound: `^1.83`, `>=1.83`, `1.83`
-    if isinstance(spec, str):
-        for clause in spec.split(","):
+    version = spec.get("version") if isinstance(spec, dict) else spec
+    branches = re.split(r"\|\|?", version) if isinstance(version, str) else [""]
+    unread = False  # a branch with no lower bound
+    for branch in branches:
+        bounds = []  # each clause that sets a lower bound: `^1.83`, `>=1.83`, `1.83`
+        for clause in branch.split(","):
             match = _POETRY_CLAUSE.fullmatch(clause.strip())
             if match:
                 bounds.append(match.group(2))
-    if any(at_least(version, floor) for version in bounds):
+        if not any(at_least(bound, floor) for bound in bounds):
+            unread = not bounds
+            break
+    else:
         return None
     reason = (
-        "allows" if bounds else "has a constraint this check cannot read, so may allow"
+        "has a constraint this check cannot read, so may allow" if unread else "allows"
     )
     return (
         f"Poetry dependency {name} = {spec!r} {reason} {name} below {floor} ({why}). "
@@ -856,7 +881,7 @@ def check_requirements_txt(path: str, text: str) -> list[Finding]:
                 continue
             findings.extend(
                 Finding(path, number, problem)
-                for problem in _install_args_problems(words, source="this file")
+                for problem in _install_args_problems(words, source="This file")
             )
             continue
         # Drop a trailing comment and per-requirement options such as --hash.

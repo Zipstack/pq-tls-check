@@ -373,6 +373,11 @@ class PoetryDependencies(unittest.TestCase):
             ('">=1.83,<2"', False),
             ('"~1.83.1"', False),
             ('"1.84.*"', False),
+            ('">=1.83,<2 || 1.0"', True),  # `||` is "or": 1.0 is allowed
+            ('">=1.83, <2 | 1.0"', True),
+            ('{ version = ">=1.83,<2||1.0" }', True),
+            ('"^1.83 || ^2.0"', False),
+            ('">=1.60,>=1.83"', False),  # one clause at the floor is enough
             ('{ version = "^1.83", extras = ["protobuf"] }', False),
         ):
             for table in (
@@ -387,6 +392,18 @@ class PoetryDependencies(unittest.TestCase):
                     self.assertEqual(len(findings), int(bad), findings)
                     if bad:
                         self.assertEqual(findings[0].line, 3)
+
+    def test_poetry_finding_says_why(self):
+        def message(spec):
+            return self.check(f"[tool.poetry.dependencies]\ngrpcio = {spec}\n")[0].message
+
+        self.assertIn("allows grpcio below", message('"1.60.0"'))
+        self.assertIn("cannot read", message('"*"'))
+        self.assertIn("cannot read", message('">=1.83 || <2"'))
+
+    def test_poetry_finding_shows_the_spec_as_written(self):
+        findings = self.check('[tool.poetry.dependencies]\ngrpcio = { git = "x" }\n')
+        self.assertIn("{'git': 'x'}", findings[0].message)
 
     def test_other_poetry_packages_are_ignored(self):
         self.assertEqual(self.check("[tool.poetry.dependencies]\nhttpx = '*'\n"), [])
@@ -419,7 +436,10 @@ class RequirementsTxt(unittest.TestCase):
             ("--requirement=base.txt  # shared", True),
             ("-rbase.txt", True),
             ("-c pins.txt", True),
+            ("--requirem base.txt", True),  # pip takes a unique prefix
+            ("--cons=pins.txt", True),
             ("-r requirements-base.txt", False),
+            ("-r requirements-base.txt  # grpcio==1.82", False),
             ("--constraint constraints.txt", False),
             ("-r $BASE", False),
             ("-e .", False),
@@ -428,8 +448,15 @@ class RequirementsTxt(unittest.TestCase):
                 findings = self.check(line + "\n")
                 self.assertEqual(len(findings), int(bad), findings)
                 if bad:
-                    self.assertIn("this file installs from", findings[0].message)
+                    self.assertIn("This file installs from", findings[0].message)
         self.assertIn("cannot parse", self.check("-r 'x\n")[0].message)
+
+    def test_option_line_findings_do_not_name_a_run(self):
+        for line in ("--pre grpcio==1.0", "--pre grpcio==${V}", "--pre $(x)"):
+            with self.subTest(line=line):
+                findings = self.check(line + "\n")
+                self.assertEqual(len(findings), 1, findings)
+                self.assertNotIn("RUN", findings[0].message)
 
     def test_continued_requirement_is_joined(self):
         self.assertEqual(self.check("grpcio>=1.60, \\\n    >=1.83\n"), [])
@@ -501,6 +528,8 @@ class RunInstalls(unittest.TestCase):
             "command pip install grpcio==1.82",
             "! pip install grpcio==1.82",
             "sudo -u app pip install grpcio==1.82",
+            "sudo -n pip install grpcio==1.82",  # -n takes no value for sudo
+            "sudo -E -H pip install grpcio==1.82",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -524,6 +553,8 @@ class RunInstalls(unittest.TestCase):
             "pip uninstall -y grpcio",
             "pip install pip-tools",
             "if pip install 'grpcio>=1.83'; then :; fi",
+            "pip --cache-dir=/c install 'grpcio>=1.83'",
+            "pip install -- 'grpcio>=1.83'",  # `--` ends the options
         ):
             with self.subTest(run=run):
                 self.assertEqual(self.problems(run), [])
@@ -543,6 +574,8 @@ class RunInstalls(unittest.TestCase):
             ("pip install -qr deps.txt", True),
             ("pip install -rdeps.txt", True),
             ("pip install -qc pins.txt 'grpcio>=1.83'", True),
+            ("pip install --requirem deps.in", True),
+            ("pip install --constr=pins.txt", True),
             ("uv pip install --system -qr deps.txt", True),
             ("pip install -Ur requirements.txt", False),
             ("uv pip sync deps.in", True),
@@ -565,6 +598,11 @@ class RunInstalls(unittest.TestCase):
             "sh -c 'pip install grpcio==1.83'",
             "echo uv pip sync requirements.txt",
             "pip --unknown-option value install grpcio==1.83",
+            # a readable install next to an unreadable one does not hide it
+            'pip-sync requirements.txt && sh -c "pip install grpcio==1.83"',
+            "python -mpip install grpcio==1.90; xargs pip install < pkgs",
+            "p'i'p install 'grpcio>=1.83' && bash -c 'pip install grpcio==1.83'",
+            '["bash", "-ec", "pip install grpcio==1.83"]',
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -577,6 +615,7 @@ class RunInstalls(unittest.TestCase):
             ('pip install "$(cat x)"', "command substitution"),
             ("pip install grpcio==${GRPC_VERSION}", "comes from a variable"),
             ("pip install 'psycopg2-binary>=$V'", "comes from a variable"),
+            ("pip install `cat /tmp/pins`", "command substitution"),
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)

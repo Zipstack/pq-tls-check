@@ -451,13 +451,15 @@ class RequirementsTxt(unittest.TestCase):
             ("--cons=pins.txt", NAME),
             ("-r requirements-base.txt", None),
             ("-r requirements-base.txt  # grpcio==1.82", None),
-            ("-r requirements-base.txt\t# x.in", None),
+            ("-r requirements-base.txt\t# grpcio==1.82", None),
             ("--constraint constraints.txt", None),
             ("-r $BASE", SHELL),  # a variable
             ("-r ${DIR}/requirements-base.txt", SHELL),  # split into words by pip
             ("-r https://h/x/requirements.txt", "a URL"),
             # pip ends a line at a `#` only after whitespace: it reads this file
-            ("-r requirements.txt#x.in", NAME),
+            ("-r requirements.txt#x.in", "a `#`"),
+            # uv ends the path at the `#`: it would read evil.txt
+            ("-r evil.txt#x.requirements.txt", "a `#`"),
             ("-e .", None),
         ):
             with self.subTest(line=line):
@@ -664,6 +666,8 @@ class RunInstalls(unittest.TestCase):
             ("pip install -r $D/requirements.txt", SHELL),
             ("pip install -r $(pwd)/requirements.txt", "read when quoted"),
             ("pip install -r https://h/x/requirements.txt", "a URL"),
+            ('pip install -r "/app/deps#1.requirements.txt"', "a `#`"),
+            ("pip install -r ~/app/*-requirements.txt", None),  # a glob or `~`
             ("uv pip install -c http://h/constraints.txt 'grpcio>=1.83'", "a URL"),
             ("pip install -r $HOME/app/requirements.txt", SHELL),
             ("pip install -r $A/$B/requirements.txt", SHELL),

@@ -44,8 +44,12 @@ Known limits:
   (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
   when git tracks it.
 - A `-r` path must be written out, optionally after a quoted `"$(pwd)/"` or
-  `` `pwd`/ ``: a variable, any other substitution and a URL are refused. The
-  directory is not checked, only the file name.
+  `` `pwd`/ ``: a variable, any other substitution, a `#` and a URL are
+  refused. The directory is not checked, only the file name (an unquoted
+  `` `pwd`/ `` in a `WORKDIR` holding a space is split by the shell).
+- In a requirements file, a line ending in a backslash and then spaces is joined to
+  the next one here, but not by pip or uv, which read the next line as its
+  own requirement.
 - An install from stdin (`-r -`) is not checked, and a `-r` file is checked
   only when git tracks it: one written during the build passes on its name
   alone.
@@ -835,7 +839,8 @@ def _install_args_problems(
 
 
 # A `-r`/`-c` path is read only when it is plain, after at most one of these.
-# A variable prefix is not one: unquoted, the shell splits its value into words.
+# No variable prefix is read: the tokenizer cannot see whether it was quoted,
+# and an unquoted one is split into words (`D="x.in -r ."` adds a file).
 _PATH_PREFIX = re.compile(r"(\$\(pwd\)|`pwd`)/")
 # `$`: a variable, `$(...)` or `$'...'`; `` ` ``: a substitution; `(`: `<(...)`;
 # `{`: `{a,b}` expansion.
@@ -848,15 +853,23 @@ def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[s
     The path is an allowlist: plain text, after at most one `$(pwd)/` or
     `` `pwd`/ ``. Any other `$`, backtick, `(` or `{` (a variable, a
     substitution, ANSI-C quoting, `{a,b}`) is refused, and so is a URL, so no
-    shell syntax has to be parsed to know which file the name is. A glob or `~`
-    passes: the name it ends in is still checked.
+    shell syntax has to be parsed to know which file the name is. So is a `#`,
+    which pip reads as part of the name and uv as the start of a comment. A
+    glob or `~` is not refused here; the name it ends in is checked like any
+    other.
     """
     if path == "-":
         return []  # stdin: see Known limits
     if "://" in path:
         return [
             f"{source} installs from '{path}' ({option}), a URL, which this check "
-            "does not read: commit the file and name it requirements.txt."
+            "does not read: install from a committed file, by path, with a name "
+            "rule 2 reads (requirements.txt, constraints.txt, ...)."
+        ]
+    if "#" in path:
+        return [
+            f"{source} installs from '{path}' ({option}), a name with a `#`, which "
+            "pip and uv read differently: rename the file."
         ]
     prefix = _PATH_PREFIX.match(path)
     rest = path[prefix.end() :] if prefix else path

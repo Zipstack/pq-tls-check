@@ -56,9 +56,11 @@ Known limits:
 - Rule 3 is built to catch mistakes. A Dockerfile written to hide an install
   (a script file it runs, `eval`, encoded text) can get past it, and so can
   `ONBUILD RUN`, `uv add`, `pipenv install` and `poetry install`. Rule 2
-  reads `uv.lock`, but not `poetry.lock` or `Pipfile.lock`. Its parser reads
-  text glued after a `$(...)` as a word of its own, so an install word glued
-  there (`/opt/$(id -u)-e x`) can be misread.
+  reads `uv.lock`, but not `poetry.lock` or `Pipfile.lock`. Rule 3's parser
+  reads text glued after an unquoted `$(...)` as a word of its own, so a word
+  glued there can be misread: `pip install -t $(pwd)-e grpcio==1.82` passes,
+  and `-r $(pwd)/requirements.txt` is refused (quote it). It also loses
+  quotes, so a quoted lone `<` or `>` is read as a redirect.
 - Dockerfile heredocs (`RUN <<EOT ... EOT`) are not parsed: a body line that
   looks like an instruction is read as one. That can refuse a Dockerfile that
   is fine, or let a later `FROM` go unchecked by taking it for a stage that a
@@ -526,6 +528,8 @@ _FILE_OPTIONS = {
 
 
 # An fd number glued to a redirect operator: the 2 of `2>&1`, not of `x 2 >f`.
+# It runs on the raw text, so it also strips such digits inside quotes; that
+# changes only the text a problem quotes (`'print(1<2)'` reads `print(<2)`).
 _GLUED_FD = re.compile(r"(?<![^\s;&|()<>])\d+(?=[<>])")
 
 
@@ -556,7 +560,8 @@ def _commands(run: str) -> list[list[str]]:
     except ValueError as exc:  # an unbalanced quote
         raise _Unparsed(str(exc)) from exc
     commands, current = [], []
-    # One entry per open `(`: the kind (`$(` or `<(`) and the enclosing
+    # One entry per open `(`: the kind (`$(`, `<(`, or `>` for a redirect into
+    # `>(...)`) and the enclosing
     # command for a substitution, None for a plain `(` that starts a subshell.
     stack: list[tuple[str, list[str]] | None] = []
     redirect_target = False
@@ -585,6 +590,7 @@ def _commands(run: str) -> list[list[str]]:
                     redirect_target = True  # `> file`: the next word is not an argument
                 continue
             i += 1
+            redirect_target = False  # `;`, `&`, `|`, `(`, `)` end a redirect
             if char == "(" and current and current[-1].endswith("$"):
                 stack.append(("$(", current))  # `$(`: read the inside on its own
                 current = []
@@ -827,7 +833,9 @@ def _install_args_problems(
 def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
     name = os.path.basename(path)
-    if "$(" in path:  # a backtick fails the name check below
+    # A substitution in the name: what it names is unknown. One in the
+    # directory leaves the name to check, as a variable does.
+    if "$(" in name or "`" in name:
         return [
             f"{source} installs from '{path}' ({option}), a command substitution, "
             "which this check does not read: name the file."

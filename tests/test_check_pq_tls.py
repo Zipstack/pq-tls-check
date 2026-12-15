@@ -620,6 +620,11 @@ class RunInstalls(unittest.TestCase):
             ("pip install -r $(echo deps.txt)", True),  # a command substitution
             ('pip install --requirement="$(ls requirements.txt)"', True),
             ("pip install -r $REQS_FILE", False),  # a variable: see Known limits
+            ('pip install -r "`ls requirements.txt`"', True),
+            ('pip install -r "requirements-$(uname -m).txt"', True),
+            ('pip install -r "requirements-`uname -m`.txt"', True),
+            ('pip install -r "$(pwd)/requirements.txt"', False),  # the name is read
+            ('pip install -r "`pwd`/requirements.txt"', False),
             ("uv pip install --requirements requirements.txt", False),
             ("uv pip install -r requirements.txt --overrides constraints.txt", False),
             ("uv pip install --system -qr deps.txt", True),
@@ -702,6 +707,10 @@ class RunInstalls(unittest.TestCase):
             "pip install -t 2 &>/dev/null grpcio==1.82",
             "pip install --python-version 3 >/dev/null grpcio==1.82",
             "pip install -i 2 >&2 grpcio==1.82",
+            # a quoted lone operator reads as a redirect; it ends at the command
+            'echo ">" && pip install grpcio==1.82',
+            'echo "<"; pip install grpcio==1.82',
+            "printf '%s\\n' '>' | pip install grpcio==1.82",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)

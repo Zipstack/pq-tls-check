@@ -43,9 +43,9 @@ Known limits:
   `RUN` install argument that is a path, a URL or a whole shell variable
   (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
   when git tracks it.
-- A `-r` path must be written out, after at most one `$(pwd)/`, `` `pwd`/ ``,
-  `$VAR/` or `${VAR}/`: any other substitution or variable is refused. The
-  directory such a prefix names is not checked, only the file name after it.
+- A `-r` path must be written out, optionally after a quoted `"$(pwd)/"` or
+  `` `pwd`/ ``: a variable, any other substitution and a URL are refused. The
+  directory is not checked, only the file name.
 - An install from stdin (`-r -`) is not checked, and a `-r` file is checked
   only when git tracks it: one written during the build passes on its name
   alone.
@@ -835,30 +835,41 @@ def _install_args_problems(
 
 
 # A `-r`/`-c` path is read only when it is plain, after at most one of these.
-_PATH_PREFIX = re.compile(
-    r"(\$\(pwd\)|`pwd`|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})/"
-)
-# `$`: a variable, `$(...)` or `$'...'`; `(`: `<(...)`; `{`: `{a,b}` expansion.
+# A variable prefix is not one: unquoted, the shell splits its value into words.
+_PATH_PREFIX = re.compile(r"(\$\(pwd\)|`pwd`)/")
+# `$`: a variable, `$(...)` or `$'...'`; `` ` ``: a substitution; `(`: `<(...)`;
+# `{`: `{a,b}` expansion.
 _UNREAD_PATH_CHARS = frozenset("$`({")
 
 
 def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it.
 
-    The path is an allowlist: plain text, after at most one `$(pwd)/`,
-    `` `pwd`/ ``, `$VAR/` or `${VAR}/`. Anything else the shell expands (a
-    substitution, a variable name, `${X:-...}`, ANSI-C quoting, `{a,b}`) is
-    refused, so no shell syntax has to be parsed to know what file the name is.
+    The path is an allowlist: plain text, after at most one `$(pwd)/` or
+    `` `pwd`/ ``. Any other `$`, backtick, `(` or `{` (a variable, a
+    substitution, ANSI-C quoting, `{a,b}`) is refused, and so is a URL, so no
+    shell syntax has to be parsed to know which file the name is. A glob or `~`
+    passes: the name it ends in is still checked.
     """
     if path == "-":
         return []  # stdin: see Known limits
+    if "://" in path:
+        return [
+            f"{source} installs from '{path}' ({option}), a URL, which this check "
+            "does not read: commit the file and name it requirements.txt."
+        ]
     prefix = _PATH_PREFIX.match(path)
     rest = path[prefix.end() :] if prefix else path
     if not rest or not _UNREAD_PATH_CHARS.isdisjoint(rest):
         return [
             f"{source} installs from '{path}' ({option}), a path built from a "
             "substitution, variable or brace expansion, which this check does not "
-            "read: write the path out, after at most one `$(pwd)/` or `$VAR/`."
+            "read: write the path out"
+            + (
+                ' (a `"$(pwd)/..."` prefix is read when quoted).'
+                if source == "RUN"
+                else "."
+            )
         ]
     name = os.path.basename(rest)
     if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):
@@ -1022,7 +1033,8 @@ def check_requirements_txt(path: str, text: str) -> list[Finding]:
     for number, line in _logical_lines(text):
         if line.startswith("-"):
             try:
-                words = shlex.split(line, comments=True)
+                # pip ends a line at a `#` after whitespace only, not inside a word.
+                words = shlex.split(re.sub(r"(^|\s)#.*$", "", line))
             except ValueError as exc:  # an unbalanced quote
                 findings.append(Finding(path, number, f"cannot parse this line: {exc}"))
                 continue

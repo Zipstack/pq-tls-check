@@ -440,25 +440,32 @@ class RequirementsTxt(unittest.TestCase):
         self.assertEqual(self.check(text), [])
 
     def test_included_files_must_have_a_name_rule_2_reads(self):
-        for line, bad in (
-            ("-r requirements/base.txt", True),
-            ("--requirement=base.txt  # shared", True),
-            ("-rbase.txt", True),
-            ("-c pins.txt", True),
-            ("--requirem base.txt", True),  # pip takes a unique prefix
-            ("--cons=pins.txt", True),
-            ("-r requirements-base.txt", False),
-            ("-r requirements-base.txt  # grpcio==1.82", False),
-            ("--constraint constraints.txt", False),
-            ("-r $BASE", True),  # a variable
-            ("-r ${DIR}/requirements-base.txt", False),
-            ("-e .", False),
+        NAME = "name it requirements.txt"
+        SHELL = "brace expansion, which this check does not read: write the path out."
+        for line, text in (
+            ("-r requirements/base.txt", NAME),
+            ("--requirement=base.txt  # shared", NAME),
+            ("-rbase.txt", NAME),
+            ("-c pins.txt", NAME),
+            ("--requirem base.txt", NAME),  # pip takes a unique prefix
+            ("--cons=pins.txt", NAME),
+            ("-r requirements-base.txt", None),
+            ("-r requirements-base.txt  # grpcio==1.82", None),
+            ("-r requirements-base.txt\t# x.in", None),
+            ("--constraint constraints.txt", None),
+            ("-r $BASE", SHELL),  # a variable
+            ("-r ${DIR}/requirements-base.txt", SHELL),  # split into words by pip
+            ("-r https://h/x/requirements.txt", "a URL"),
+            # pip ends a line at a `#` only after whitespace: it reads this file
+            ("-r requirements.txt#x.in", NAME),
+            ("-e .", None),
         ):
             with self.subTest(line=line):
                 findings = self.check(line + "\n")
-                self.assertEqual(len(findings), int(bad), findings)
-                if bad:
+                self.assertEqual(len(findings), int(text is not None), findings)
+                if text is not None:
                     self.assertIn("This file installs from", findings[0].message)
+                    self.assertIn(text, findings[0].message)
         self.assertIn("cannot parse", self.check("-r 'x\n")[0].message)
 
     def test_option_line_findings_do_not_name_a_run(self):
@@ -636,9 +643,9 @@ class RunInstalls(unittest.TestCase):
             ('pip install -r "$(pwd)/$(cat "/x/a b")"', SHELL),
             ('pip install -r "/app/$(cat "/x/requirements.txt x")"', SHELL),
             ('pip install -c "/app/$(cat "/x/a b")"', SHELL),
-            ('pip install -r "$PWD/deps.lst"', NAME),  # a variable directory
-            ("pip install -r ${APP}/deps.lst", NAME),
-            ("pip install -r ${APP}/requirements.txt", None),
+            ('pip install -r "$PWD/deps.lst"', SHELL),  # a variable directory
+            ("pip install -r ${APP}/deps.lst", SHELL),
+            ("pip install -r ${APP}/requirements.txt", SHELL),
             ('pip install -r "$(pwd)/$REQS"', SHELL),  # a variable name
             ('uv pip sync "$(ls /src/*.in)"', SHELL),
             ('pip install --requirement="$(find /src -name requirements.txt)"', SHELL),
@@ -652,8 +659,13 @@ class RunInstalls(unittest.TestCase):
             ("uv pip sync requirements.txt", None),
             ("pip-sync deps.txt", NAME),
             ("pip-sync requirements.txt dev-requirements.txt", None),
-            # only `$(pwd)/`, `pwd`/, `$VAR/` or `${VAR}/` may come before the path
-            ("pip install -r $HOME/app/requirements.txt", None),
+            # only `$(pwd)/` or `pwd`/ may come before the path: a variable's value
+            # is split into words by the shell (`D="x.in -r ."` adds a file)
+            ("pip install -r $D/requirements.txt", SHELL),
+            ("pip install -r $(pwd)/requirements.txt", "read when quoted"),
+            ("pip install -r https://h/x/requirements.txt", "a URL"),
+            ("uv pip install -c http://h/constraints.txt 'grpcio>=1.83'", "a URL"),
+            ("pip install -r $HOME/app/requirements.txt", SHELL),
             ("pip install -r $A/$B/requirements.txt", SHELL),
             ('pip install -r "/x/$(pwd)/requirements.txt"', SHELL),  # only first
             ('pip install -r "${X:-/a}/requirements.txt"', SHELL),

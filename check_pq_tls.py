@@ -32,8 +32,7 @@ Three rules, checked over every file git tracks under the repository root:
    `xargs pip install`, a shell-form `sh -c "pip install x"`, a here-string,
    a backtick or a quoted `"$(...)"`) is refused rather than passed. So is a
    floor package whose version is a shell variable. An unquoted
-   `$(pip install x)` is read like any other install, also where it is an
-   option's value (`pip install -t $(pwd)/lib x`).
+   `$(pip install x)` or `<(pip install x)` is read like any other install.
 
 Known limits:
 - Rule 1 checks images whose name (the last part of the path) is `python`,
@@ -235,10 +234,9 @@ def _logical_lines(text: str, *, newline_only: bool = False) -> Iterator[tuple[i
     Blank and comment lines are dropped. Inside a continued line, Docker
     skips them and keeps joining, while pip ends the line there (its
     `join_lines`), so a requirement after `x \\` and a blank line stands on its
-    own; each file is read its own tool's way. Docker and pip both drop the
-    line-continuation backslash and the newline without adding a space, so a
-    line split inside an image name still names that image; the pieces are
-    joined the same way.
+    own. Docker and pip both drop the line-continuation backslash and the
+    newline without adding a space, so a line split inside an image name still
+    names that image; the pieces are joined the same way.
 
     pip splits lines as Python's `splitlines()` does. Docker splits on `\n`
     only, so a Dockerfile is read with `newline_only`: otherwise a form feed
@@ -534,9 +532,12 @@ def _commands(run: str) -> list[list[str]]:
 
     A redirect target is kept as a command of its own, so a here-string
     (`sh <<< "pip install x"`) is still scanned for an install, and the fd
-    number of a redirect (the 2 of `2>&1`) is dropped. An unquoted `$(...)`
-    is read as a command of its own, and stands as the word `$(...)` in the
-    command around it, so `pip install -t $(pwd)/lib x` still reads `x`.
+    number of a redirect (the 2 of `2>&1`) is dropped. A redirect operator
+    (`>&`, `&>`, `>>`) is read whole, so it does not end the command. An
+    unquoted `$(...)`, and a process substitution `<(...)`, is read as a
+    command of its own and stands as the word `$(...)` or `<(...)` in the
+    command around it, so `pip install -t $(pwd)/lib x` still reads `x`. Text
+    glued after the `)` (`/lib`) becomes a word of its own.
     """
     lexer = shlex.shlex(run.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
@@ -546,9 +547,9 @@ def _commands(run: str) -> list[list[str]]:
     except ValueError as exc:  # an unbalanced quote
         raise _Unparsed(str(exc)) from exc
     commands, current = [], []
-    # One entry per open `(`: the enclosing command for a `$(`, None for a
-    # plain `(` that starts a subshell.
-    stack: list[list[str] | None] = []
+    # One entry per open `(`: the kind (`$(` or `<(`) and the enclosing
+    # command for a substitution, None for a plain `(` that starts a subshell.
+    stack: list[tuple[str, list[str]] | None] = []
     redirect_target = False
     for token in tokens:
         if not set(token) <= set("&|;()<>"):
@@ -558,14 +559,26 @@ def _commands(run: str) -> list[list[str]]:
             else:
                 current.append(token)
             continue
-        for char in token:
-            if char in "<>":
+        i = 0
+        while i < len(token):
+            char = token[i]
+            if char in "<>" or token[i : i + 2] == "&>":
                 if current and current[-1].isdigit():
                     current.pop()  # the fd number of `2>&1`
-                redirect_target = True  # `> file`: the next word is not an argument
+                i += 1
+                while i < len(token) and token[i] in "<>&|":
+                    i += 1  # the rest of the operator: `>&`, `>>`, `<<<`
+                if token[i : i + 1] == "(":  # `<(...)`: read the inside on its own
+                    stack.append(("<(", current))
+                    current = []
+                    redirect_target = False
+                    i += 1
+                else:
+                    redirect_target = True  # `> file`: the next word is not an argument
                 continue
+            i += 1
             if char == "(" and current and current[-1].endswith("$"):
-                stack.append(current)  # `$(`: read what is inside on its own
+                stack.append(("$(", current))  # `$(`: read the inside on its own
                 current = []
                 continue
             if current:
@@ -574,10 +587,13 @@ def _commands(run: str) -> list[list[str]]:
             if char == "(":
                 stack.append(None)
             elif char == ")" and stack:
-                outer = stack.pop()
-                if outer is not None:  # the end of a `$(...)`
-                    current = outer
-                    current[-1] = current[-1][:-1] + "$(...)"
+                entry = stack.pop()
+                if entry is not None:  # the end of a substitution
+                    kind, current = entry
+                    if kind == "$(":
+                        current[-1] = current[-1][:-1] + "$(...)"
+                    else:
+                        current.append("<(...)")
     if current:
         commands.append(current)
     return commands
@@ -793,6 +809,10 @@ def _install_args_problems(
             problems.append(f"RUN installs a package after the lock: {problem}")
         elif problem:
             problems.append(problem)
+    if take_value in _FILE_OPTIONS:  # pip refuses a `-r` with no file too
+        problems.append(
+            f"{source} gives {take_value} no file, so what it installs cannot be checked."
+        )
     return problems
 
 

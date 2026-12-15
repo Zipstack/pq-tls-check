@@ -46,7 +46,7 @@ jobs:
 
       - name: Ruff
         run: |
-          python -m pip install ruff==0.16.9
+          python -m pip install -r requirements-dev.txt
           ruff check .
           ruff format --check .
 
@@ -82,12 +82,20 @@ jobs:
         with:
           root: tests/fixtures/bad-install
 
-      - name: Require both bad fixtures to have failed
+      - name: Bad dependency floor fails
+        id: bad-floor
+        continue-on-error: true
+        uses: ./
+        with:
+          root: tests/fixtures/bad-floor
+
+      - name: Require every bad fixture to have failed
         env:
           IMAGE: ${{ steps.bad-image.outcome }}
+          FLOOR: ${{ steps.bad-floor.outcome }}
           INSTALL: ${{ steps.bad-install.outcome }}
         run: |
-          if [ "$IMAGE" != "failure" ] || [ "$INSTALL" != "failure" ]; then
-            echo "::error::a bad fixture passed the check (image: $IMAGE, install: $INSTALL)"
+          if [ "$IMAGE" != failure ] || [ "$FLOOR" != failure ] || [ "$INSTALL" != failure ]; then
+            echo "::error::a bad fixture passed (image: $IMAGE, floor: $FLOOR, install: $INSTALL)"
             exit 1
           fi

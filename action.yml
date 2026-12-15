@@ -8,7 +8,7 @@ inputs:
     default: .
   floors:
     description: >-
-      Extra or replacement dependency floors, NAME=VERSION, split by commas or
+      Extra or raised dependency floors, NAME=VERSION, split by commas or
       newlines. A default floor can be raised, not lowered. Empty keeps the defaults.
     default: ""
 runs:

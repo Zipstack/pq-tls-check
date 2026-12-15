@@ -13,10 +13,13 @@ TLS (the `X25519MLKEM768` key exchange):
    requirements in `pyproject.toml` and in any `.txt` file whose name has
    `requirements` or `constraints` as a word split off by `-`, `_` or `.`
    (`requirements.txt`, `requirements-dev.txt`, `dev_requirements.txt`,
-   `constraints.txt`).
+   `constraints.txt`). Poetry's dependency tables count too, and a `-r` or
+   `-c` line in a requirements file must name one of those files.
 3. A Dockerfile `RUN pip install` / `uv pip install` / `python -m pip install`
-   is held to the same floors, and any `-r` or `-c` file it reads must be one
-   rule 2 checks. An install the check finds but cannot read is refused.
+   / `uv pip sync` / `pip-sync` is held to the same floors, and any `-r` or
+   `-c` file it reads must be one rule 2 checks. An install the check finds
+   but cannot read (inside `sh -c "..."`, a backtick or a `$(...)`, or a
+   floor package whose version is a shell variable) is refused.
 
 `check_pq_tls.py` documents each rule and its known limits. It uses only the
 Python standard library.
@@ -56,8 +59,10 @@ The action needs Python 3.11 or later on the runner and `git`.
 
 - **Pin a full commit SHA from `main`.** The action's first step refuses a tag
   or branch pin, a short SHA, and a commit that is not on this repository's
-  `main` (for example an unmerged pull request's head), and fails closed if
-  the GitHub API cannot answer.
+  `main` (for example an unmerged pull request's head). If the GitHub API
+  cannot answer (an outage or a rate limit), it prints a warning and the job
+  goes on: a check for mistakes should not stop every caller's merges while
+  GitHub is degraded.
 - **That step catches mistakes, not attacks.** GitHub runs the `action.yml`
   and scripts of the pinned commit, and resolves a SHA anywhere in the fork
   network. A commit pushed to a fork can therefore be pinned as if it were
@@ -84,8 +89,8 @@ ruff check . && ruff format --check .
 ```
 
 CI runs the unit tests on Python 3.11 to 3.13, ruff at a pinned version, and
-the action itself (`uses: ./`) against a fixture that must pass and one per
-rule that must fail.
+the action itself (`uses: ./`) against a fixture that must pass and one for
+each rule that must fail.
 
 Never commit `.env` files, keys or credentials: this repository is public, and
 a pushed commit stays reachable after its branch is deleted.

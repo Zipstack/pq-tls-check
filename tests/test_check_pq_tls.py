@@ -57,6 +57,19 @@ class Dockerfiles(unittest.TestCase):
                 self.assertEqual(findings[0].line, 3)
                 self.assertIn("only -trixie tags are allowed", findings[0].message)
 
+    def test_lines_split_on_newline_only_as_docker_does(self):
+        # A form feed or U+2028 after the backslash does not continue the
+        # line for Docker, so the next FROM is an instruction of its own.
+        for end in ("\f", "\u2028", "\x85"):
+            with self.subTest(end=repr(end)):
+                text = (
+                    "FROM python:3.12-slim-trixie\n"
+                    f"RUN echo x \\{end}\n"
+                    "FROM python:3.12-slim\n"
+                )
+                findings = c.check_dockerfile("Dockerfile", text)
+                self.assertEqual([f.line for f in findings], [3], findings)
+
     def test_tab_after_the_keyword(self):
         self.assertEqual(len(self.check("FROM\tpython:3.12-slim\n")), 1)
         self.assertEqual(self.check("ARG\tT=3.12-slim-trixie\nFROM\tpython:${T}\n"), [])
@@ -345,6 +358,40 @@ class Pyprojects(unittest.TestCase):
         self.assertIn("cannot parse", findings[0].message)
 
 
+class PoetryDependencies(unittest.TestCase):
+    def check(self, table):
+        return c.check_pyproject("pyproject.toml", table)
+
+    def test_poetry_constraints(self):
+        for spec, bad in (
+            ('"1.60.0"', True),
+            ('"^1.60"', True),
+            ('"*"', True),
+            ('"<2"', True),
+            ('{ git = "https://example.invalid/grpc" }', True),
+            ('"^1.83"', False),
+            ('">=1.83,<2"', False),
+            ('"~1.83.1"', False),
+            ('"1.84.*"', False),
+            ('{ version = "^1.83", extras = ["protobuf"] }', False),
+        ):
+            for table in (
+                "tool.poetry.dependencies",
+                "tool.poetry.dev-dependencies",
+                "tool.poetry.group.dev.dependencies",
+            ):
+                with self.subTest(spec=spec, table=table):
+                    findings = self.check(
+                        f"[{table}]\npython = '^3.12'\ngrpcio = {spec}\n"
+                    )
+                    self.assertEqual(len(findings), int(bad), findings)
+                    if bad:
+                        self.assertEqual(findings[0].line, 3)
+
+    def test_other_poetry_packages_are_ignored(self):
+        self.assertEqual(self.check("[tool.poetry.dependencies]\nhttpx = '*'\n"), [])
+
+
 class RequirementsTxt(unittest.TestCase):
     def check(self, text):
         return c.check_requirements_txt("requirements.txt", text)
@@ -353,7 +400,8 @@ class RequirementsTxt(unittest.TestCase):
         text = (
             "# tools\n"
             "-e file:/unstract/sdk1[aws]\n"
-            "-r other.txt\n"
+            "-r requirements-other.txt\n"
+            "-c constraints.txt\n"
             "--index-url https://example.invalid/simple\n"
             "httpx<0.29\n"
             "psycopg2-binary>=2.9.11  # PQ floor\n"
@@ -364,6 +412,24 @@ class RequirementsTxt(unittest.TestCase):
             "\n"
         )
         self.assertEqual(self.check(text), [])
+
+    def test_included_files_must_have_a_name_rule_2_reads(self):
+        for line, bad in (
+            ("-r requirements/base.txt", True),
+            ("--requirement=base.txt  # shared", True),
+            ("-rbase.txt", True),
+            ("-c pins.txt", True),
+            ("-r requirements-base.txt", False),
+            ("--constraint constraints.txt", False),
+            ("-r $BASE", False),
+            ("-e .", False),
+        ):
+            with self.subTest(line=line):
+                findings = self.check(line + "\n")
+                self.assertEqual(len(findings), int(bad), findings)
+                if bad:
+                    self.assertIn("this file installs from", findings[0].message)
+        self.assertIn("cannot parse", self.check("-r 'x\n")[0].message)
 
     def test_continued_requirement_is_joined(self):
         self.assertEqual(self.check("grpcio>=1.60, \\\n    >=1.83\n"), [])
@@ -419,6 +485,22 @@ class RunInstalls(unittest.TestCase):
             "pip install \"grpcio==1.82; python_version>'3.8'\"",
             "pip install grpcio>=1.83",  # unquoted: `>` is a redirect
             "pip install > /tmp/log grpcio==1.82",  # a redirect does not end it
+            "pip --no-cache-dir install grpcio==1.82",
+            "pip -q --cache-dir /c install grpcio==1.82",
+            "python -I -m pip --no-cache-dir install grpcio==1.82",
+            "python3 -mpip install grpcio==1.82",
+            "python -W ignore -X utf8 -m pip install grpcio==1.82",
+            "uv --no-cache pip install --system grpcio==1.82",
+            '["sh", "-c", "pip install grpcio==1.82"]',
+            "[ -f x ] && pip install grpcio==1.82",  # shell form, not exec form
+            "if pip install grpcio==1.82; then :; fi",
+            "while pip install grpcio==1.82; do :; done",
+            "{ pip install grpcio==1.82; }",
+            "time pip install grpcio==1.82",
+            "nice -n 5 pip install grpcio==1.82",
+            "command pip install grpcio==1.82",
+            "! pip install grpcio==1.82",
+            "sudo -u app pip install grpcio==1.82",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -435,6 +517,13 @@ class RunInstalls(unittest.TestCase):
             "pip download grpcio==1.0",
             "pip list | grep grpcio",
             "INSTALLER=pip install grpcio==1.0",
+            "[ -f /etc/os-release ] || exit 1",  # not JSON: Docker runs shell form
+            '["pip", 1]',  # not a list of strings: shell form too
+            "pip freeze > /tmp/install.log",
+            "apt-get install -y python3-pip && pip3 install 'grpcio>=1.83'",
+            "pip uninstall -y grpcio",
+            "pip install pip-tools",
+            "if pip install 'grpcio>=1.83'; then :; fi",
         ):
             with self.subTest(run=run):
                 self.assertEqual(self.problems(run), [])
@@ -450,6 +539,16 @@ class RunInstalls(unittest.TestCase):
             ("pip install -r $REQS", False),
             ("uv pip install --system -r pyproject.toml", False),
             ("opentelemetry-bootstrap -a requirements | uv pip install -r -", False),
+            ("pip install -Ur deps.txt", True),
+            ("pip install -qr deps.txt", True),
+            ("pip install -rdeps.txt", True),
+            ("pip install -qc pins.txt 'grpcio>=1.83'", True),
+            ("uv pip install --system -qr deps.txt", True),
+            ("pip install -Ur requirements.txt", False),
+            ("uv pip sync deps.in", True),
+            ("uv pip sync requirements.txt", False),
+            ("pip-sync deps.txt", True),
+            ("pip-sync requirements.txt dev-requirements.txt", False),
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -462,16 +561,31 @@ class RunInstalls(unittest.TestCase):
             "echo pip install grpcio==1.83",
             "xargs pip install < pins",
             "uv run pip install grpcio==1.83",
+            "echo `pip install grpcio==1.83`",
+            "sh -c 'pip install grpcio==1.83'",
+            "echo uv pip sync requirements.txt",
+            "pip --unknown-option value install grpcio==1.83",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("in a form this check cannot read", problems[0])
 
+    def test_unreadable_install_arguments_are_refused(self):
+        for run, text in (
+            ("pip install $(cat /tmp/extra) grpcio==1.82", "command substitution"),
+            ('pip install "$(cat x)"', "command substitution"),
+            ("pip install grpcio==${GRPC_VERSION}", "comes from a variable"),
+            ("pip install 'psycopg2-binary>=$V'", "comes from a variable"),
+        ):
+            with self.subTest(run=run):
+                problems = self.problems(run)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(text, problems[0])
+
     def test_an_unsplittable_run_is_refused_only_if_it_installs(self):
         self.assertIn("cannot split", self.problems("pip install 'grpcio")[0])
         self.assertEqual(self.problems("echo 'unbalanced"), [])
-        self.assertIn("exec-form", self.problems('["pip", 1]')[0])
 
     def test_a_value_option_does_not_eat_a_package(self):
         self.assertEqual(

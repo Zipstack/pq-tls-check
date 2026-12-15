@@ -16,14 +16,19 @@ Three rules, checked over every file git tracks under the repository root:
    `pyproject.toml` or a requirements or constraints file (`requirements.txt`,
    `dev-requirements.txt`, `constraints.txt`): its lower bound must be the
    floor or higher. A `name @ <url>` requirement has no version to compare, so
-   it is refused too.
+   it is refused too. Poetry dependency tables in a `pyproject.toml` are read
+   as well. A `-r` or `-c` line in a requirements file must name a file rule 2
+   reads.
 3. A Dockerfile `RUN` that installs packages after the lock (`pip install`,
-   `uv pip install`, `python -m pip install`, in shell or exec form, after
-   BuildKit flags such as `--mount`, and behind `VAR=value`, `sudo`, `env`,
-   `then` or `do`) is held to the same floors: each package it names must
-   meet its floor, and each `-r` or `-c` file must be one rule 2 reads. An
-   install the check finds but cannot read (such as `echo pip install x` or
-   `xargs pip install`) is refused rather than passed.
+   `uv pip install`, `python -m pip install`, `uv pip sync`, `pip-sync`, in
+   shell or exec form, after BuildKit flags such as `--mount`, with pip's
+   global options, and behind `VAR=value`, `sudo`, `env`, `if`, `then`, `do`
+   and the like) is held to the same floors: each package it names must meet
+   its floor, and each `-r` or `-c` file must be one rule 2 reads. Every
+   `pip ... install` in the RUN's text must be one the check reads as a
+   command: one it cannot read (`echo pip install x`, `xargs pip install`,
+   `sh -c "pip install x"`, a backtick or a `$(...)`) is refused rather than
+   passed. So is a floor package whose version is a shell variable.
 
 Known limits:
 - Rule 1 checks images whose name (the last part of the path) is `python`,
@@ -31,12 +36,15 @@ Known limits:
   distroless) is not checked.
 - A requirements line that does not start with a package name, such as a
   bare URL or `-e git+https://...#egg=grpcio`, is not checked. Neither is a
-  `RUN` install argument that is a path, a URL or a shell variable: a local
-  package's own `pyproject.toml` is checked by rule 2 when git tracks it.
-- A `RUN` install from stdin (`-r -`) or from a variable is not checked, and a
+  `RUN` install argument that is a path, a URL or a whole shell variable
+  (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
+  when git tracks it.
+- An install from stdin (`-r -`) or from a variable is not checked, and a
   `-r` file is checked only when git tracks it: one written during the build
-  passes on its name alone. An install inside a quoted string (`sh -c "pip
-  install x"`) is not seen.
+  passes on its name alone.
+- A `pyproject.toml` is read for `[project]`, `[dependency-groups]`,
+  `[tool.uv]` and Poetry's tables; other tools' tables (such as
+  `[tool.pdm.dev-dependencies]`) are not.
 - Rule 1 reads ARG defaults from the file. A `--build-arg` that overrides one
   at build time is not checked.
 - Floors are checked on direct requirements only. A dependency that pulls a
@@ -212,7 +220,7 @@ def is_dockerfile(path: str) -> bool:
 # --- rule 1: Dockerfile base images -----------------------------------------
 
 
-def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
+def _logical_lines(text: str, *, newline_only: bool = False) -> Iterator[tuple[int, str]]:
     """Instructions with backslash continuations joined, comments dropped.
 
     Blank and comment lines are skipped everywhere, including inside a
@@ -220,15 +228,21 @@ def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
     line-continuation backslash and the newline without adding a space, so a
     line split inside an image name still names that image; the pieces are
     joined the same way.
+
+    pip splits lines as Python's `splitlines()` does. Docker splits on `\n`
+    only, so a Dockerfile is read with `newline_only`: otherwise a form feed
+    or a Unicode line separator would end a line that Docker continues.
     """
+    lines = text.split("\n") if newline_only else text.splitlines()
     start, buf = 0, []
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(lines, 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
         if not buf:
             start = number
-        piece = raw.rstrip()
+        # Docker continues a line only on a backslash followed by spaces or tabs.
+        piece = raw.rstrip(" \t\r") if newline_only else raw.rstrip()
         if piece.endswith("\\"):
             buf.append(piece[:-1])
             continue
@@ -352,7 +366,7 @@ def check_dockerfile(path: str, text: str) -> list[Finding]:
     global_args: dict[str, str] = {}
     stages: set[str] = set()
     seen_from = False
-    for line, instruction in _logical_lines(text):
+    for line, instruction in _logical_lines(text, newline_only=True):
         # Docker splits the keyword off at any whitespace, a tab included.
         keyword, _, rest = instruction.replace("\t", " ").partition(" ")
         keyword = keyword.upper()
@@ -371,14 +385,49 @@ def check_dockerfile(path: str, text: str) -> list[Finding]:
 # --- rule 3: installs after the lock ----------------------------------------
 
 # Words a shell runs a command behind: `then pip install`, `env X=1 pip ...`.
-_WRAPPERS = {"sudo", "exec", "env", "then", "do", "else", "time", "nice", "command", "!"}
+_WRAPPERS = {
+    "sudo", "exec", "env", "time", "nice", "command", "!", "{",
+    "if", "elif", "then", "else", "while", "until", "do",
+}  # fmt: skip
+# Wrapper options whose value is the next word: `nice -n 5`, `sudo -u app`.
+_WRAPPER_VALUE_OPTIONS = {"-n", "-u", "-g", "-f", "-o", "-C"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _PIP = re.compile(r"pip[\d.]*")
 _PYTHON = re.compile(r"python[\d.]*")
+_SHELLS = {"sh", "bash", "dash", "ash"}
 _BUILDKIT_FLAG = re.compile(r"\s*--[a-z-]+=\S*")
+# `pip ... install` or `pip ... sync` anywhere in a command's text, as separate
+# words. Every one must be an install the parser read, or the RUN is refused.
+_LOOSE_INSTALL = re.compile(
+    r"(?<![\w.=-])pip[\d.]*\b[^;&|\n]*?(?:^|(?<=[\s\"',\[]))(?:install|sync)(?![\w.-])"
+)
 
+# pip's and uv's global options that take a value, as in `pip --cache-dir x install`.
+_GLOBAL_VALUE_OPTIONS = {
+    "--cache-dir",
+    "--log",
+    "--log-file",
+    "--proxy",
+    "--timeout",
+    "--retries",
+    "--exists-action",
+    "--trusted-host",
+    "--cert",
+    "--client-cert",
+    "--python",
+    "--use-feature",
+    "--use-deprecated",
+    "--keyring-provider",
+    "--progress-bar",
+    "--directory",
+    "--project",
+    "--config-file",
+    "--color",
+    "-p",
+}
 
-# Options whose value is the next word; `--opt=value` is one word either way.
+# Install options whose value is the next word; `--opt=value` is one word either
+# way, and a short option's value can also be attached (`-rfile`, `-Ur file`).
 _VALUE_OPTIONS = {
     "-r",
     "--requirement",
@@ -458,16 +507,49 @@ def _commands(run: str) -> list[list[str]]:
     return commands
 
 
-def _install_at(words: list[str], i: int) -> int | None:
-    """Index of the first argument when an install command starts at words[i]."""
+def _skip_options(words: list[str], j: int) -> int:
+    """Index of the first word at or after j that is not a global option."""
+    while j < len(words) and words[j].startswith("-") and words[j] != "-":
+        option, eq, _ = words[j].partition("=")
+        j += 2 if option in _GLOBAL_VALUE_OPTIONS and not eq else 1
+    return j
+
+
+def _install_at(words: list[str], i: int) -> tuple[int, str] | None:
+    """(index of the first argument, subcommand) when words[i] starts an install.
+
+    The forms read are `pip [options] install`, `python [options] -m pip
+    [options] install`, `uv [options] pip [options] install|sync` and
+    `pip-sync`.
+    """
     first = os.path.basename(words[i])
-    rest = words[i + 1 : i + 4]
-    if _PIP.fullmatch(first) and rest[:1] == ["install"]:
-        return i + 2
-    if first == "uv" and rest[:2] == ["pip", "install"]:
-        return i + 3
-    if _PYTHON.fullmatch(first) and rest[:3] == ["-m", "pip", "install"]:
-        return i + 4
+    if first == "pip-sync":  # pip-tools: installs exactly the files it names
+        return i + 1, "sync"
+    if _PIP.fullmatch(first):
+        j = _skip_options(words, i + 1)
+    elif _PYTHON.fullmatch(first):
+        j = i + 1
+        while (
+            j < len(words) and words[j].startswith("-") and not words[j].startswith("-m")
+        ):
+            j += 2 if words[j] in ("-W", "-X") else 1  # python's own options
+        if words[j : j + 1] == ["-m"] and _PIP.fullmatch("".join(words[j + 1 : j + 2])):
+            j = _skip_options(words, j + 2)
+        elif j < len(words) and _PIP.fullmatch(words[j].removeprefix("-m")):
+            j = _skip_options(words, j + 1)  # `-mpip`
+        else:
+            return None
+    elif first == "uv":
+        j = _skip_options(words, i + 1)
+        if words[j : j + 1] != ["pip"]:
+            return None
+        j = _skip_options(words, j + 1)
+        if words[j : j + 1] == ["sync"]:
+            return j + 1, "sync"
+    else:
+        return None
+    if words[j : j + 1] == ["install"]:
+        return j + 1, "install"
     return None
 
 
@@ -480,6 +562,10 @@ def _command_start(words: list[str]) -> int:
             i += 1
         elif word.startswith("-") and i and words[i - 1] in _WRAPPERS:
             i += 1  # an option of the wrapper, such as `env -i`
+        elif (
+            i > 1 and words[i - 1] in _WRAPPER_VALUE_OPTIONS and words[i - 2] in _WRAPPERS
+        ):
+            i += 1  # the value of one, such as the 5 of `nice -n 5`
         else:
             break
     return i
@@ -488,20 +574,25 @@ def _command_start(words: list[str]) -> int:
 def install_problems(run: str) -> list[str]:
     """Why a RUN instruction's package installs miss a floor (rule 3).
 
-    An install the check can see but cannot read is refused, never passed.
+    An install the check can see but cannot read is refused, never passed:
+    every `pip ... install` (or `sync`) in the RUN's text must be one that the
+    parser read as a command.
     """
     while match := _BUILDKIT_FLAG.match(run):  # RUN --mount=... --network=...
         run = run[match.end() :]
     run = run.strip()
-    if run.startswith("["):  # exec form: RUN ["pip", "install", "x"]
+    commands = None
+    if run.startswith("["):  # exec form, RUN ["pip", "install", "x"], if it is JSON
         try:
             words = json.loads(run)
         except ValueError:
-            words = None
-        if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
-            return [f"cannot parse the exec-form RUN {run!r}"]
-        commands = [words]
-    else:
+            words = None  # not JSON: Docker runs it as shell form, `[ -f x ]`
+        if isinstance(words, list) and words and all(isinstance(w, str) for w in words):
+            if os.path.basename(words[0]) in _SHELLS and words[1:2] == ["-c"]:
+                run = " ".join(words[2:3])  # ["sh", "-c", "..."]: read the script
+            else:
+                commands = [words]
+    if commands is None:
         try:
             commands = _commands(run)
         except _Unparsed as exc:
@@ -512,59 +603,102 @@ def install_problems(run: str) -> list[str]:
                 "cannot be checked. Balance its quotes."
             ]
     problems = []
+    read = 0
     for words in commands:
         start = _command_start(words)
-        args = _install_at(words, start) if start < len(words) else None
-        if args is None:
-            if any(_install_at(words, i) for i in range(start + 1, len(words))):
-                problems.append(
-                    f"RUN '{' '.join(words)}' installs packages in a form this check "
-                    "cannot read. Run it as its own command: `pip install ...`, "
-                    "`uv pip install ...` or `python -m pip install ...`."
-                )
+        found = _install_at(words, start) if start < len(words) else None
+        if found is None:
             continue
-        problems.extend(_install_args_problems(words[args:]))
+        read += 1
+        args, subcommand = found
+        problems.extend(_install_args_problems(words[args:], subcommand))
+    if read < len(_LOOSE_INSTALL.findall(run)):
+        problems.append(
+            f"RUN '{run}' installs packages in a form this check cannot read (after "
+            "another command, in a quoted string, a backtick or a `$(...)`). Run it "
+            "as its own command: `pip install ...`, `uv pip install ...` or "
+            "`python -m pip install ...`."
+        )
     return problems
 
 
-_LOOSE_INSTALL = re.compile(r"\b(?:pip[\d.]*|uv\s+pip)\s+install\b")
+def _option_value(word: str) -> tuple[str, str | None] | None:
+    """(option, value or None if it is the next word) for a value option.
+
+    Reads `--opt=value`, `--opt`, `-r file`, `-rfile` and short options
+    bundled as pip's parser reads them (`-Ur file`, `-qrfile`). None when the
+    word is a flag that takes no value.
+    """
+    if word.startswith("--"):
+        option, eq, value = word.partition("=")
+        if option in _VALUE_OPTIONS:
+            return option, value if eq else None
+        return None
+    for k, char in enumerate(word[1:], 2):
+        if f"-{char}" in _VALUE_OPTIONS:
+            return f"-{char}", word[k:] or None
+    return None
 
 
-def _install_args_problems(words: list[str]) -> list[str]:
+def _install_args_problems(
+    words: list[str], subcommand: str = "install", source: str = "RUN"
+) -> list[str]:
     problems = []
     take_value = None
     for word in words:
         if take_value is not None:
             if take_value in _FILE_OPTIONS:
-                problems.extend(_install_file_problem(take_value, word))
+                problems.extend(_install_file_problem(take_value, word, source))
             take_value = None
             continue
-        option, eq, value = word.partition("=")
-        if word.startswith("-"):
-            if option in _FILE_OPTIONS and eq:
-                problems.extend(_install_file_problem(option, value))
-            elif option in _VALUE_OPTIONS and not eq:
+        if word.startswith("-") and word != "-":
+            found = _option_value(word)
+            if found is None:
+                continue
+            option, value = found
+            if value is None:
                 take_value = option
+            elif option in _FILE_OPTIONS:
+                problems.extend(_install_file_problem(option, value, source))
             continue
-        direct_url = _REQ.match(word)
-        direct_url = direct_url and direct_url.group(2).lstrip().startswith("@")
-        if "$" in word or word.startswith(".") or ("/" in word and not direct_url):
-            continue  # a variable, a path or a URL: see Known limits
+        if subcommand == "sync":  # `uv pip sync requirements.txt`
+            problems.extend(_install_file_problem("sync", word, source))
+            continue
+        if "$(" in word or "`" in word or word.endswith("$"):
+            problems.append(
+                "RUN passes a `$(...)` or backtick command substitution to the "
+                "install, so the packages it names cannot be checked. List them, or "
+                "install from a requirements file."
+            )
+            continue
+        match = _REQ.match(word)
+        name = normalise(match.group(1)) if match else ""
+        if "$" in word:
+            if name in FLOORS:
+                problems.append(
+                    f"RUN installs '{word}': the {name} version comes from a variable, "
+                    f"so it cannot be checked against its floor {FLOORS[name][0]}. "
+                    "Write the version in the RUN."
+                )
+            continue  # any other variable: see Known limits
+        direct_url = match and match.group(2).lstrip().startswith("@")
+        if word.startswith(".") or ("/" in word and not direct_url):
+            continue  # a path or a URL: see Known limits
         problem = _requirement_problem(word)
         if problem:
             problems.append(f"RUN installs a package after the lock: {problem}")
     return problems
 
 
-def _install_file_problem(option: str, path: str) -> list[str]:
+def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
     name = os.path.basename(path)
-    if path == "-" or "$" in path or name == "pyproject.toml":
+    if path == "-" or "$" in path:
         return []  # stdin or a variable: see Known limits
-    if REQUIREMENTS_NAME.search(name):
-        return []
+    if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):
+        return []  # a file rule 2 reads
     return [
-        f"RUN installs from '{path}' ({option}), which this check does not read: "
+        f"{source} installs from '{path}' ({option}), which this check does not read: "
         "name it requirements.txt, requirements-<x>.txt, <x>-requirements.txt or "
         "constraints.txt (`_` or `.` also work in place of `-`) so its floors are "
         "checked."
@@ -653,19 +787,78 @@ def check_pyproject(path: str, text: str) -> list[Finding]:
             problem = _requirement_problem(requirement)
             if problem:
                 findings.append(Finding(path, _line_of(text, requirement), problem))
+    for name, spec in _poetry_dependencies(data):
+        problem = _poetry_problem(name, spec)
+        if problem:
+            findings.append(Finding(path, _line_of(text, name), problem))
     return findings
+
+
+_POETRY_CLAUSE = re.compile(r"(\^|~=?|>=|==|=)?\s*(\d+(?:\.\d+)*)(?:\.\*)?")
+
+
+def _poetry_dependencies(data: dict) -> Iterator[tuple[str, object]]:
+    """(name, constraint) for each Poetry dependency, main and every group."""
+    poetry = data.get("tool", {}).get("poetry", {})
+    tables = [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
+    tables += [g.get("dependencies", {}) for g in poetry.get("group", {}).values()]
+    for table in tables:
+        if isinstance(table, dict):
+            yield from table.items()
+
+
+def _poetry_problem(name: str, spec: object) -> str | None:
+    """Why a Poetry constraint does not hold a FLOORS package at or above its floor.
+
+    A constraint is a string or a table's `version`; each comma-separated
+    clause that is a bare version or starts with `^`, `~`, `~=`, `>=` or `==`
+    sets a lower bound. One with no such clause (`*`, `<2`) is refused: its
+    lower bound cannot be read.
+    """
+    name = normalise(name)
+    if name not in FLOORS:
+        return None
+    floor, why = FLOORS[name]
+    if isinstance(spec, dict):
+        spec = spec.get("version")
+    bounds = []  # each clause that sets a lower bound: `^1.83`, `>=1.83`, `1.83`
+    if isinstance(spec, str):
+        for clause in spec.split(","):
+            match = _POETRY_CLAUSE.fullmatch(clause.strip())
+            if match:
+                bounds.append(match.group(2))
+    if any(at_least(version, floor) for version in bounds):
+        return None
+    reason = (
+        "allows" if bounds else "has a constraint this check cannot read, so may allow"
+    )
+    return (
+        f"Poetry dependency {name} = {spec!r} {reason} {name} below {floor} ({why}). "
+        f'Declare it as "^{floor}" or ">={floor}".'
+    )
 
 
 def check_requirements_txt(path: str, text: str) -> list[Finding]:
     """Findings for every FLOORS requirement in a pip requirements file.
 
-    Option lines (`-r`, `-e`, `--index-url`, ...) do not parse as a requirement
-    and are skipped, so a file pulled in with `-r` is checked only if it is
-    tracked and named like one too.
+    A `-r` or `-c` line must name a file rule 2 reads, as in a RUN (rule 3):
+    any other file it pulls in is not checked. Other option lines (`-e`,
+    `--index-url`, ...) are skipped.
     """
     findings: list[Finding] = []
     # Continued lines are joined first; a finding names the line it starts on.
     for number, line in _logical_lines(text):
+        if line.startswith("-"):
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError as exc:  # an unbalanced quote
+                findings.append(Finding(path, number, f"cannot parse this line: {exc}"))
+                continue
+            findings.extend(
+                Finding(path, number, problem)
+                for problem in _install_args_problems(words, source="this file")
+            )
+            continue
         # Drop a trailing comment and per-requirement options such as --hash.
         requirement = re.split(r"\s#|\s--", " " + line)[0].strip()
         problem = _requirement_problem(requirement)
@@ -773,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
         "--floors",
         default="",
         help="NAME=VERSION pairs, split by commas or newlines, that add a floor "
-        "or replace a default one",
+        "or raise a default one",
     )
     args = parser.parse_args(argv)
     try:

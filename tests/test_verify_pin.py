@@ -86,14 +86,14 @@ class FetchJson(unittest.TestCase):
                 v.fetch_json("https://api/x", "")
         self.assertEqual(m.call_count, 1)
 
-    def test_server_errors_are_retried_then_refused(self):
+    def test_server_errors_are_retried_then_unconfirmed(self):
         with (
             mock.patch.object(
                 v.urllib.request, "urlopen", side_effect=self.error(502)
             ) as m,
             mock.patch.object(v.time, "sleep"),
         ):
-            with self.assertRaisesRegex(v.Refused, "after 3 attempts"):
+            with self.assertRaisesRegex(v.Unconfirmed, "after 3 attempts"):
                 v.fetch_json("https://api/x", "")
         self.assertEqual(m.call_count, 3)
 
@@ -126,8 +126,8 @@ class FetchJson(unittest.TestCase):
     def test_rate_limits_are_retried_after_retry_after(self):
         for code, headers in (
             (429, {}),
-            (403, {"X-RateLimit-Remaining": "0"}),
             (403, {"Retry-After": "7"}),
+            (429, {"Retry-After": str(v.MAX_WAIT)}),
         ):
             with self.subTest(code=code, headers=headers):
                 limited = urllib.error.HTTPError("u", code, "x", headers, None)
@@ -140,17 +140,37 @@ class FetchJson(unittest.TestCase):
                     self.assertEqual(
                         v.fetch_json("https://api/x", ""), {"status": "behind"}
                     )
-                sleep.assert_called_once_with(7 if "Retry-After" in headers else 2)
+                sleep.assert_called_once_with(int(headers.get("Retry-After", 2)))
 
-    def test_long_retry_after_is_capped_and_named(self):
-        limited = urllib.error.HTTPError("u", 429, "x", {"Retry-After": "3600"}, None)
-        with (
-            mock.patch.object(v.urllib.request, "urlopen", side_effect=limited),
-            mock.patch.object(v.time, "sleep") as sleep,
+    def test_a_limit_that_waiting_cannot_clear_is_unconfirmed_at_once(self):
+        for code, headers in (
+            (429, {"Retry-After": str(v.MAX_WAIT + 1)}),
+            (403, {"X-RateLimit-Remaining": "0"}),
+            (403, {"X-RateLimit-Remaining": "0", "Retry-After": "1"}),
         ):
-            with self.assertRaisesRegex(v.Refused, "rate limit"):
-                v.fetch_json("https://api/x", "")
-        self.assertEqual(sleep.call_args_list, [mock.call(v.MAX_WAIT)] * 2)
+            with self.subTest(code=code, headers=headers):
+                limited = urllib.error.HTTPError("u", code, "x", headers, None)
+                with (
+                    mock.patch.object(
+                        v.urllib.request, "urlopen", side_effect=limited
+                    ) as m,
+                    mock.patch.object(v.time, "sleep") as sleep,
+                ):
+                    with self.assertRaisesRegex(v.Unconfirmed, "rate limit"):
+                        v.fetch_json("https://api/x", "")
+                self.assertEqual(m.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_a_body_that_is_not_json_is_retried(self):
+        with (
+            mock.patch.object(
+                v.urllib.request,
+                "urlopen",
+                side_effect=[self.ok(b"<html>proxy</html>"), self.ok()],
+            ),
+            mock.patch.object(v.time, "sleep"),
+        ):
+            self.assertEqual(v.fetch_json("https://api/x", ""), {"status": "behind"})
 
     def test_plain_403_is_refused_at_once(self):
         with mock.patch.object(
@@ -217,6 +237,12 @@ class Main(unittest.TestCase):
         f.assert_called_once_with(
             f"https://ghe/api/repos/Zipstack/pq-tls-check/compare/main...{SHA}", "tok"
         )
+
+    def test_unconfirmed_warns_and_passes(self):
+        with mock.patch.object(v, "fetch_json", side_effect=v.Unconfirmed("down")):
+            code, out = self.run_main({"GITHUB_ACTION_PATH": PATH})
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("::warning::could not confirm"))
 
     def test_local_run_passes(self):
         code, out = self.run_main({"GITHUB_ACTION_PATH": "/w/repo/repo"})

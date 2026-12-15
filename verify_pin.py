@@ -4,8 +4,11 @@
 This catches a pin made by mistake: a tag or branch (which can be moved), a
 short SHA, or a commit that is not on this repository's main branch, such as
 the head of an unmerged pull request. It asks the GitHub API whether the
-pinned commit is on main, and stops the job if it is not or if the API cannot
-answer.
+pinned commit is on main, and stops the job if it is not.
+
+When the API cannot answer (an outage, a rate limit, a network error after
+the retries), it warns and lets the job go on. A check for mistakes is not
+worth stopping every calling repository's merges while GitHub is degraded.
 
 It cannot stop a malicious pin. GitHub runs the action.yml and this file from
 the pinned commit, so a commit pushed to a fork of this repository brings its
@@ -16,7 +19,7 @@ main branch.
 A local `uses: ./` (this repository's own CI) runs from the checkout, has no
 pin, and is not checked.
 
-Exit status: 0 verified or local, 1 refused.
+Exit status: 0 verified, local, or unconfirmed (with a warning); 1 refused.
 """
 
 from __future__ import annotations
@@ -35,11 +38,15 @@ from pathlib import PurePath
 SHA = re.compile(r"[0-9a-f]{40}")
 BRANCH = "main"
 ATTEMPTS = 3
-MAX_WAIT = 20  # seconds; a longer Retry-After is cut to this
+MAX_WAIT = 20  # seconds; a longer Retry-After is not waited for
 
 
 class Refused(Exception):
     """The pin is not one this action runs from."""
+
+
+class Unconfirmed(Exception):
+    """The GitHub API could not say whether the pin is on main."""
 
 
 def pinned_ref(action_path: str) -> tuple[str, str, str] | None:
@@ -62,16 +69,28 @@ def _rate_limited(exc: urllib.error.HTTPError) -> bool:
     )
 
 
-def _wait(exc: urllib.error.HTTPError | None, attempt: int) -> float:
-    """Seconds before the next attempt: Retry-After if given, capped."""
-    retry_after = exc.headers.get("Retry-After") if exc and exc.headers else None
+def _wait(exc: urllib.error.HTTPError | None, attempt: int) -> float | None:
+    """Seconds before the next attempt, or None when waiting cannot help.
+
+    That is a spent primary rate limit (`X-RateLimit-Remaining: 0`, which
+    resets up to an hour later) or a Retry-After longer than MAX_WAIT.
+    """
+    headers = exc.headers if exc is not None and exc.headers else {}
+    if headers.get("X-RateLimit-Remaining") == "0":
+        return None
+    retry_after = headers.get("Retry-After")
     if retry_after and retry_after.isdigit():
-        return min(int(retry_after), MAX_WAIT)
+        return int(retry_after) if int(retry_after) <= MAX_WAIT else None
     return 2**attempt
 
 
 def fetch_json(url: str, token: str) -> dict:
-    """GET a JSON object from the GitHub API, retrying transient failures."""
+    """GET a JSON object from the GitHub API, retrying transient failures.
+
+    Raises Refused for an answer that settles it (a 4xx other than a rate
+    limit, a body that is not a JSON object) and Unconfirmed when no answer
+    could be had.
+    """
     if not url.startswith("https://"):
         raise Refused(f"refusing a non-https API URL: {url}")
     request = urllib.request.Request(url)  # noqa: S310 - https checked above
@@ -89,7 +108,7 @@ def fetch_json(url: str, token: str) -> dict:
             return data
         except urllib.error.HTTPError as exc:
             if _rate_limited(exc):
-                last = f"GitHub API rate limit hit ({exc.code}); re-run the job later"
+                last = f"GitHub API rate limit hit ({exc.code})"
             elif exc.code >= 500:
                 last = f"GitHub API answered {exc.code}"
             else:
@@ -99,9 +118,12 @@ def fetch_json(url: str, token: str) -> dict:
         # URLError wrapping urlopen does for the request itself.
         except (OSError, http.client.HTTPException, ValueError) as exc:
             last = f"GitHub API call failed: {exc!r}"
+        wait = _wait(http_error, attempt)
+        if wait is None:
+            raise Unconfirmed(f"{last} for {url}")
         if attempt < ATTEMPTS:
-            time.sleep(_wait(http_error, attempt))
-    raise Refused(f"{last} for {url} after {ATTEMPTS} attempts")
+            time.sleep(wait)
+    raise Unconfirmed(f"{last} for {url} after {ATTEMPTS} attempts")
 
 
 def verify(
@@ -110,7 +132,10 @@ def verify(
     token: str,
     fetch: Callable[[str, str], dict] | None = None,
 ) -> str:
-    """Return what was verified; raise Refused when the pin is not acceptable."""
+    """Return what was verified; raise Refused when the pin is not acceptable.
+
+    Raises Unconfirmed when the GitHub API cannot answer.
+    """
     pin = pinned_ref(action_path)
     if pin is None:
         return "running from a local checkout (uses: ./): no pin to check"
@@ -142,6 +167,9 @@ def main() -> int:
     except Refused as exc:
         print(f"::error::{exc}")
         return 1
+    except Unconfirmed as exc:
+        print(f"::warning::could not confirm the pin is on {BRANCH} ({exc}); going on")
+        return 0
     print(message)
     return 0
 

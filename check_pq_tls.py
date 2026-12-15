@@ -43,9 +43,11 @@ Known limits:
   `RUN` install argument that is a path, a URL or a whole shell variable
   (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
   when git tracks it.
-- A `-r` file named through a command substitution is refused unless the
-  substitution ends its directory (`"$(pwd)/requirements.txt"`).
-- An install from stdin (`-r -`) or from a variable is not checked, and a
+- A `-r` file named through a command substitution is refused unless a `/`
+  follows the last substitution (`"$(pwd)/requirements.txt"`); the name after
+  it is checked.
+- An install from stdin (`-r -`) or from a file whose name is a variable is
+  not checked (ANSI-C quoting, `$'deps.txt'`, reads as one), and a
   `-r` file is checked only when git tracks it: one written during the build
   passes on its name alone.
 - A `pyproject.toml` is read for `[project]`, `[dependency-groups]`,
@@ -837,18 +839,19 @@ def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[s
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
     rest = path
     if "$(" in path or "`" in path:
-        # Only a substitution that ends the directory (`$(pwd)/x.txt`) is
-        # allowed: the name after it is checked below. Anywhere else, what
-        # the path names is unknown.
+        # Only a substitution followed by `/` (`$(pwd)/x.txt`) is allowed:
+        # the name after it is checked below. Anywhere else, or when one is
+        # left open (shlex splits `"$(cat "a b")"` at the space), what the
+        # path names is unknown.
         rest = path[max(path.rfind(")"), path.rfind("`")) + 1 :]
-        if not rest.startswith("/"):
+        if not rest.startswith("/") or "$(" in rest:
             return [
                 f"{source} installs from '{path}' ({option}), a command "
                 "substitution, which this check does not read: name the file."
             ]
     name = os.path.basename(rest)
-    if path == "-" or "$" in rest:
-        return []  # stdin or a variable: see Known limits
+    if path == "-" or "$" in name:
+        return []  # stdin or a variable name: see Known limits
     if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):
         return []  # a file rule 2 reads
     return [

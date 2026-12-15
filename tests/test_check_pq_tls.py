@@ -628,6 +628,15 @@ class RunInstalls(unittest.TestCase):
             ('pip install -c "`pwd`/pins.lst"', True),
             ('pip install -r "$(cat /app/reqlist)"', True),  # a `/` inside
             ('pip install -r "$(echo dev-)requirements.txt"', True),
+            ('pip install -r "$(echo a)b/requirements.txt"', True),
+            ('pip install -r "/app/$(cat "/x/req list")"', True),  # split by shlex
+            ('pip install -r "$(pwd)/$(cat "/x/a b")"', True),
+            ('pip install -r "/app/$(cat "/x/requirements.txt x")"', True),
+            ('pip install -c "/app/$(cat "/x/a b")"', True),
+            ('pip install -r "$PWD/deps.lst"', True),  # a variable directory
+            ("pip install -r ${APP}/deps.lst", True),
+            ("pip install -r ${APP}/requirements.txt", False),
+            ('pip install -r "$(pwd)/$REQS"', False),  # a variable name
             ('uv pip sync "$(ls /src/*.in)"', True),
             ('pip install --requirement="$(find /src -name requirements.txt)"', True),
             ('pip install -r "$(dirname $0)/x/requirements.txt"', False),

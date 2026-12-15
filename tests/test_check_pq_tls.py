@@ -472,6 +472,14 @@ class RequirementsTxt(unittest.TestCase):
         findings = self.check("-e file:/x\ngrpcio>=1.60, \\\n    <2\n")
         self.assertEqual([f.line for f in findings], [2])
 
+    def test_blank_or_comment_line_ends_a_continued_requirement(self):
+        # pip ends the line there, unlike Docker, so the next one stands alone.
+        for gap in ("", "# note", "   "):
+            with self.subTest(gap=gap):
+                text = f"requests==2.32.0 \\\n{gap}\npsycopg2-binary==2.9.10\n"
+                findings = self.check(text)
+                self.assertEqual([f.line for f in findings], [3], findings)
+
     def test_floors_missed(self):
         text = "-e file:/x\npsycopg2-binary<2.9.10\ngrpcio  # no bound\n"
         findings = self.check(text)
@@ -568,6 +576,12 @@ class RunInstalls(unittest.TestCase):
             "time -f %e pip install 'grpcio>=1.83'",
             "pip install 'grpcio>=1.83' > /tmp/log 2>&1",
             "pip install pip-tools && pip-sync requirements.txt",
+            "sh -c'pip installer'",  # not the word `install`
+            "sh -c'pip freeze-install'",
+            # the fd number of a redirect is not an argument
+            "uv pip sync requirements.txt 2>&1",
+            "pip-sync requirements.txt 2>/dev/null | tail -5",
+            "pip install 'grpcio>=1.83' 1>/dev/null",
         ):
             with self.subTest(run=run):
                 self.assertEqual(self.problems(run), [])
@@ -593,6 +607,10 @@ class RunInstalls(unittest.TestCase):
             ("uv pip install --constraints=pins.txt 'grpcio>=1.83'", True),
             ("uv pip install -r requirements.txt --overrides overrides.txt", True),
             ("uv pip install -r requirements.txt --build-constraint bc.txt", True),
+            ("uv pip install -r requirements.txt --override pins.txt", True),
+            ("uv pip install -r requirements.txt --build-constraints bc.txt", True),
+            ("uv pip install -r requirements.txt -bbc.txt", True),
+            ("uv pip install -r requirements.txt -b bc.txt", True),
             ("uv pip install --requirements requirements.txt", False),
             ("uv pip install -r requirements.txt --overrides constraints.txt", False),
             ("uv pip install --system -qr deps.txt", True),
@@ -643,7 +661,7 @@ class RunInstalls(unittest.TestCase):
 
     def test_unreadable_install_arguments_are_refused(self):
         for run, text in (
-            ("pip install $(cat /tmp/extra) grpcio==1.82", "command substitution"),
+            ("pip install $(cat /tmp/extra) 'grpcio>=1.83'", "command substitution"),
             ('pip install "$(cat x)"', "command substitution"),
             ("pip install grpcio==${GRPC_VERSION}", "comes from a variable"),
             ("pip install 'psycopg2-binary>=$V'", "comes from a variable"),
@@ -653,6 +671,22 @@ class RunInstalls(unittest.TestCase):
                 problems = self.problems(run)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(text, problems[0])
+
+    def test_a_substitution_does_not_hide_the_rest_of_the_install(self):
+        for run in (
+            "pip install $(cat /tmp/extra) grpcio==1.82",
+            "pip install -t $(pwd)/lib grpcio==1.82",
+            "pip install --index-url $(cat /run/secrets/url) grpcio==1.82",
+            "pip --cache-dir $(mktemp -d) install grpcio==1.82",
+            "pip install -r $(ls requirements*.txt) grpcio==1.82",
+            "echo $(echo $(pip install grpcio==1.82))",  # nested
+            "(cd /src && pip install grpcio==1.82)",  # a subshell
+        ):
+            with self.subTest(run=run):
+                problems = self.problems(run)
+                self.assertTrue(
+                    any("allows grpcio below 1.83" in p for p in problems), problems
+                )
 
     def test_an_unsplittable_run_is_refused_only_if_it_installs(self):
         self.assertIn("cannot split", self.problems("pip install 'grpcio")[0])

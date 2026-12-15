@@ -16,8 +16,10 @@ TLS (the `X25519MLKEM768` key exchange):
    `constraints.txt`). Poetry's dependency tables count too, and a `-r` or
    `-c` line in a requirements file must name one of those files.
 3. A Dockerfile `RUN pip install` / `uv pip install` / `python -m pip install`
-   / `uv pip sync` / `pip-sync` is held to the same floors, and any `-r` or
-   `-c` file it reads must be one rule 2 checks. An install the check finds
+   / `uv pip sync` / `pip-sync` is held to the same floors, and any
+   requirements file it reads (`-r`, `-c`, and uv's `--requirements`,
+   `--constraints`, `--override(s)` and `--build-constraint(s)`/`-b`) must be
+   one rule 2 checks. An install the check finds
    but cannot read (inside a shell-form `sh -c "..."`, a here-string, a
    backtick or a quoted `"$(...)"`, or a floor package whose version is a
    shell variable) is refused. The check is built to catch mistakes, not a

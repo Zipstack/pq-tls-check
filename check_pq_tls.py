@@ -24,13 +24,16 @@ Three rules, checked over every file git tracks under the repository root:
    shell or exec form, after BuildKit flags such as `--mount`, with pip's
    global options, and behind `VAR=value`, `sudo`, `env`, `if`, `then`, `do`
    and the like) is held to the same floors: each package it names must meet
-   its floor, and each `-r` or `-c` file must be one rule 2 reads. A command
-   whose words hold `pip ... install` must be an install the check reads:
-   one it cannot read (`echo pip install x`, `xargs pip install`, a
-   shell-form `sh -c "pip install x"`, a here-string, a backtick or a quoted
-   `"$(...)"`) is refused rather than passed. An unquoted `$(pip install x)`
-   is read like any other install. So is a floor package whose version is a shell
-   variable.
+   its floor, and each requirements file it names (`-r`, `-c`, and uv's
+   `--requirements`, `--constraints`, `--override(s)` and
+   `--build-constraint(s)`/`-b`) must be one rule 2 reads. A command whose
+   words hold `pip ... install` or `pip-sync` must be an install the check
+   reads: one it cannot read (`echo pip install x`, `which pip-sync`,
+   `xargs pip install`, a shell-form `sh -c "pip install x"`, a here-string,
+   a backtick or a quoted `"$(...)"`) is refused rather than passed. So is a
+   floor package whose version is a shell variable. An unquoted
+   `$(pip install x)` is read like any other install, also where it is an
+   option's value (`pip install -t $(pwd)/lib x`).
 
 Known limits:
 - Rule 1 checks images whose name (the last part of the path) is `python`,
@@ -229,8 +232,10 @@ def is_dockerfile(path: str) -> bool:
 def _logical_lines(text: str, *, newline_only: bool = False) -> Iterator[tuple[int, str]]:
     """Instructions with backslash continuations joined, comments dropped.
 
-    Blank and comment lines are skipped everywhere, including inside a
-    continued instruction, as Docker does. Docker and pip both drop the
+    Blank and comment lines are dropped. Inside a continued line, Docker
+    skips them and keeps joining, while pip ends the line there (its
+    `join_lines`), so a requirement after `x \\` and a blank line stands on its
+    own; each file is read its own tool's way. Docker and pip both drop the
     line-continuation backslash and the newline without adding a space, so a
     line split inside an image name still names that image; the pieces are
     joined the same way.
@@ -244,6 +249,9 @@ def _logical_lines(text: str, *, newline_only: bool = False) -> Iterator[tuple[i
     for number, raw in enumerate(lines, 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
+            if buf and not newline_only:  # pip ends a continued line here
+                yield start, "".join(buf).strip()
+                buf = []
             continue
         if not buf:
             start = number
@@ -421,8 +429,8 @@ _LOOSE_INSTALL = re.compile(
 )
 
 # The same inside one word that was a quoted string (`-c'pip install x'`,
-# `--split-string="pip install x"`): it needs whitespace after `pip`, so
-# `pip-tools` or `PIP=1` do not match.
+# `--split-string="pip install x"`). `install` and `sync` must be whole words
+# there, so `pip installer` does not match.
 _QUOTED_INSTALL = re.compile(
     r"pip[\d.]*(?:\s+\S+)*?\s+(?:install|sync)(?![\w.-])|pip-sync(?![\w.-])"
 )
@@ -525,7 +533,10 @@ def _commands(run: str) -> list[list[str]]:
     """The words of each simple command in a RUN's shell form.
 
     A redirect target is kept as a command of its own, so a here-string
-    (`sh <<< "pip install x"`) is still scanned for an install.
+    (`sh <<< "pip install x"`) is still scanned for an install, and the fd
+    number of a redirect (the 2 of `2>&1`) is dropped. An unquoted `$(...)`
+    is read as a command of its own, and stands as the word `$(...)` in the
+    command around it, so `pip install -t $(pwd)/lib x` still reads `x`.
     """
     lexer = shlex.shlex(run.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
@@ -535,20 +546,38 @@ def _commands(run: str) -> list[list[str]]:
     except ValueError as exc:  # an unbalanced quote
         raise _Unparsed(str(exc)) from exc
     commands, current = [], []
+    # One entry per open `(`: the enclosing command for a `$(`, None for a
+    # plain `(` that starts a subshell.
+    stack: list[list[str] | None] = []
     redirect_target = False
     for token in tokens:
-        if set(token) <= set("&|;()<>"):
-            if "<" in token or ">" in token:
+        if not set(token) <= set("&|;()<>"):
+            if redirect_target:
+                redirect_target = False
+                commands.append([token])
+            else:
+                current.append(token)
+            continue
+        for char in token:
+            if char in "<>":
+                if current and current[-1].isdigit():
+                    current.pop()  # the fd number of `2>&1`
                 redirect_target = True  # `> file`: the next word is not an argument
+                continue
+            if char == "(" and current and current[-1].endswith("$"):
+                stack.append(current)  # `$(`: read what is inside on its own
+                current = []
                 continue
             if current:
                 commands.append(current)
             current = []
-        elif redirect_target:
-            redirect_target = False
-            commands.append([token])
-        else:
-            current.append(token)
+            if char == "(":
+                stack.append(None)
+            elif char == ")" and stack:
+                outer = stack.pop()
+                if outer is not None:  # the end of a `$(...)`
+                    current = outer
+                    current[-1] = current[-1][:-1] + "$(...)"
     if current:
         commands.append(current)
     return commands
@@ -682,7 +711,7 @@ def install_problems(run: str) -> list[str]:
     if unreadable:
         problems.append(
             f"RUN '{run}' installs packages in a form this check cannot read (after "
-            "another command, in a quoted string, a backtick or a `$(...)`). Run it "
+            "another command, in a quoted string or a backtick). Run it "
             "as its own command: `pip install ...`, `uv pip install ...` or "
             "`python -m pip install ...`."
         )

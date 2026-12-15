@@ -624,6 +624,13 @@ class RunInstalls(unittest.TestCase):
             ('pip install -r "requirements-$(uname -m).txt"', True),
             ('pip install -r "requirements-`uname -m`.txt"', True),
             ('pip install -r "$(pwd)/requirements.txt"', False),  # the name is read
+            ('pip install -r "$(pwd)/deps.lst"', True),
+            ('pip install -c "`pwd`/pins.lst"', True),
+            ('pip install -r "$(cat /app/reqlist)"', True),  # a `/` inside
+            ('pip install -r "$(echo dev-)requirements.txt"', True),
+            ('uv pip sync "$(ls /src/*.in)"', True),
+            ('pip install --requirement="$(find /src -name requirements.txt)"', True),
+            ('pip install -r "$(dirname $0)/x/requirements.txt"', False),
             ('pip install -r "`pwd`/requirements.txt"', False),
             ("uv pip install --requirements requirements.txt", False),
             ("uv pip install -r requirements.txt --overrides constraints.txt", False),

@@ -43,6 +43,8 @@ Known limits:
   `RUN` install argument that is a path, a URL or a whole shell variable
   (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
   when git tracks it.
+- A `-r` file named through a command substitution is refused unless the
+  substitution ends its directory (`"$(pwd)/requirements.txt"`).
 - An install from stdin (`-r -`) or from a variable is not checked, and a
   `-r` file is checked only when git tracks it: one written during the build
   passes on its name alone.
@@ -560,9 +562,10 @@ def _commands(run: str) -> list[list[str]]:
     except ValueError as exc:  # an unbalanced quote
         raise _Unparsed(str(exc)) from exc
     commands, current = [], []
-    # One entry per open `(`: the kind (`$(`, `<(`, or `>` for a redirect into
-    # `>(...)`) and the enclosing
-    # command for a substitution, None for a plain `(` that starts a subshell.
+    # One entry per open `(`: the kind and the enclosing command for a
+    # substitution (`$(` for `$(...)`, `<(` for `<(...)` or `>(...)` as an
+    # argument, `>` for one that is a redirect target, as in `> >(...)` or
+    # `< <(...)`), None for a plain `(` that starts a subshell.
     stack: list[tuple[str, list[str]] | None] = []
     redirect_target = False
     for token in tokens:
@@ -832,15 +835,19 @@ def _install_args_problems(
 
 def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
     """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
-    name = os.path.basename(path)
-    # A substitution in the name: what it names is unknown. One in the
-    # directory leaves the name to check, as a variable does.
-    if "$(" in name or "`" in name:
-        return [
-            f"{source} installs from '{path}' ({option}), a command substitution, "
-            "which this check does not read: name the file."
-        ]
-    if path == "-" or "$" in path:
+    rest = path
+    if "$(" in path or "`" in path:
+        # Only a substitution that ends the directory (`$(pwd)/x.txt`) is
+        # allowed: the name after it is checked below. Anywhere else, what
+        # the path names is unknown.
+        rest = path[max(path.rfind(")"), path.rfind("`")) + 1 :]
+        if not rest.startswith("/"):
+            return [
+                f"{source} installs from '{path}' ({option}), a command "
+                "substitution, which this check does not read: name the file."
+            ]
+    name = os.path.basename(rest)
+    if path == "-" or "$" in rest:
         return []  # stdin or a variable: see Known limits
     if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):
         return []  # a file rule 2 reads

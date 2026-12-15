@@ -1,0 +1,17 @@
+# Never commit secrets or keys to this public repository.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+credentials*
+*.secret
+
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/

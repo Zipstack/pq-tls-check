@@ -70,12 +70,8 @@ def _rate_limited(exc: urllib.error.HTTPError) -> bool:
 
 
 def _says_rate_limited(exc: urllib.error.HTTPError) -> bool:
-    """A 403 whose body names a rate limit.
-
-    A secondary rate limit can come with neither Retry-After nor
-    X-RateLimit-Remaining, and GitHub then asks for a wait of at least a
-    minute.
-    """
+    """A 403 whose body names a rate limit (a secondary limit can carry no
+    rate-limit headers)."""
     try:
         body = exc.read(4096)
     except (OSError, http.client.HTTPException):
@@ -127,6 +123,7 @@ def fetch_json(url: str, token: str) -> dict:
             elif exc.code >= 500:
                 last = f"GitHub API answered {exc.code}"
             elif exc.code == 403 and _says_rate_limited(exc):
+                # GitHub asks for a wait of at least a minute, past MAX_WAIT.
                 raise Unconfirmed(
                     f"GitHub API secondary rate limit hit (403) for {url}"
                 ) from exc

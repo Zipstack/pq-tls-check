@@ -99,12 +99,13 @@ jobs:
             echo "::error::a bad fixture passed (image: $IMAGE, floor: $FLOOR, install: $INSTALL)"
             exit 1
           fi
-          # A failure must be a finding (exit 1), not a crash or exit 2.
+          # A failure must be a finding: exit 1 with the findings summary, not
+          # exit 2 or a traceback (which also exits 1).
           for fixture in bad-image bad-floor bad-install; do
             status=0
-            python check_pq_tls.py --root "tests/fixtures/$fixture" > /dev/null || status=$?
-            if [ "$status" != 1 ]; then
-              echo "::error::$fixture exited $status, not 1"
+            output=$(python check_pq_tls.py --root "tests/fixtures/$fixture" 2>&1) || status=$?
+            if [ "$status" != 1 ] || ! printf '%s\n' "$output" | grep -q 'problem(s) found'; then
+              echo "::error::$fixture exited $status without reporting findings: $output"
               exit 1
             fi
           done

@@ -132,6 +132,15 @@ class Dockerfiles(unittest.TestCase):
             findings, _ = c.check_tree(root)
             self.assertEqual([f.line for f in findings], [1])
 
+    def test_arg_default_can_name_an_earlier_arg(self):
+        good = "ARG PY=3.12\nARG BASE=python:${PY}-slim-trixie\nFROM ${BASE}\n"
+        self.assertEqual(self.check(good), [])
+        self.assertEqual(
+            self.check("ARG PY=3.12 BASE=python:${PY}-slim-trixie\nFROM $BASE\n"), []
+        )
+        bad = self.check("ARG PY=3.12\nARG BASE=python:${PY}-slim\nFROM ${BASE}\n")
+        self.assertIn("python:3.12-slim", bad[0].message)
+
     def test_only_args_before_the_first_from_feed_from(self):
         # Docker expands FROM from global ARGs; one declared inside a stage doesn't.
         text = (
@@ -555,6 +564,10 @@ class RunInstalls(unittest.TestCase):
             "if pip install 'grpcio>=1.83'; then :; fi",
             "pip --cache-dir=/c install 'grpcio>=1.83'",
             "pip install -- 'grpcio>=1.83'",  # `--` ends the options
+            "env -u FOO pip install 'grpcio>=1.83'",
+            "time -f %e pip install 'grpcio>=1.83'",
+            "pip install 'grpcio>=1.83' > /tmp/log 2>&1",
+            "pip install pip-tools && pip-sync requirements.txt",
         ):
             with self.subTest(run=run):
                 self.assertEqual(self.problems(run), [])
@@ -576,6 +589,12 @@ class RunInstalls(unittest.TestCase):
             ("pip install -qc pins.txt 'grpcio>=1.83'", True),
             ("pip install --requirem deps.in", True),
             ("pip install --constr=pins.txt", True),
+            ("uv pip install --requirements deps.in", True),  # uv's spellings
+            ("uv pip install --constraints=pins.txt 'grpcio>=1.83'", True),
+            ("uv pip install -r requirements.txt --overrides overrides.txt", True),
+            ("uv pip install -r requirements.txt --build-constraint bc.txt", True),
+            ("uv pip install --requirements requirements.txt", False),
+            ("uv pip install -r requirements.txt --overrides constraints.txt", False),
             ("uv pip install --system -qr deps.txt", True),
             ("pip install -Ur requirements.txt", False),
             ("uv pip sync deps.in", True),
@@ -603,6 +622,19 @@ class RunInstalls(unittest.TestCase):
             "python -mpip install grpcio==1.90; xargs pip install < pkgs",
             "p'i'p install 'grpcio>=1.83' && bash -c 'pip install grpcio==1.83'",
             '["bash", "-ec", "pip install grpcio==1.83"]',
+            'sh -c "pip install grpcio==1.83"; echo done',  # not reset by a later one
+            # a quoted script glued to its option
+            "sh -c'pip install grpcio==1.83'",
+            'env --split-string="pip install grpcio==1.83"',
+            "su -c'pip install grpcio==1.83' app",
+            '["sh", "-c", "env --split-string=\'pip install grpcio==1.83\'"]',
+            'sh <<< "pip install grpcio==1.83"',  # a here-string
+            'env -S "pip install grpcio==1.83" pip install requests',
+            # forms the reader accepts, where it cannot read them
+            "timeout 600 python -mpip install grpcio==1.83",
+            "sh -c 'python -mpip install grpcio==1.83'",
+            "timeout 600 pip-sync requirements.txt",
+            "sh -c 'pip-sync requirements.txt'",
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)

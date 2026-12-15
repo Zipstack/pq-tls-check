@@ -18,9 +18,10 @@ TLS (the `X25519MLKEM768` key exchange):
 3. A Dockerfile `RUN pip install` / `uv pip install` / `python -m pip install`
    / `uv pip sync` / `pip-sync` is held to the same floors, and any `-r` or
    `-c` file it reads must be one rule 2 checks. An install the check finds
-   but cannot read (inside a shell-form `sh -c "..."`, a backtick or a
-   `$(...)`, or a floor package whose version is a shell variable) is
-   refused.
+   but cannot read (inside a shell-form `sh -c "..."`, a here-string, a
+   backtick or a quoted `"$(...)"`, or a floor package whose version is a
+   shell variable) is refused. The check is built to catch mistakes, not a
+   Dockerfile written to hide an install.
 
 `check_pq_tls.py` documents each rule and its known limits. It uses only the
 Python standard library.

@@ -194,6 +194,16 @@ class FetchJson(unittest.TestCase):
             with self.assertRaises(v.Refused):
                 v.fetch_json("https://api/x", "")
 
+    def test_403_whose_body_cannot_be_read_is_refused(self):
+        class Unreadable(io.BytesIO):
+            def read(self, *args):
+                raise OSError("reset")
+
+        error = urllib.error.HTTPError("u", 403, "x", {}, Unreadable())
+        with mock.patch.object(v.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaisesRegex(v.Refused, "answered 403"):
+                v.fetch_json("https://api/x", "")
+
     def test_403_with_another_message_is_refused(self):
         body = b'{"message": "Resource not accessible by integration"}'
         error = urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(body))

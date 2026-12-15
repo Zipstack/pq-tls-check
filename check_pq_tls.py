@@ -27,8 +27,9 @@ Three rules, checked over every file git tracks under the repository root:
    its floor, and each `-r` or `-c` file must be one rule 2 reads. A command
    whose words hold `pip ... install` must be an install the check reads:
    one it cannot read (`echo pip install x`, `xargs pip install`, a
-   shell-form `sh -c "pip install x"`, a backtick or a `$(...)`) is refused
-   rather than passed. So is a floor package whose version is a shell
+   shell-form `sh -c "pip install x"`, a here-string, a backtick or a quoted
+   `"$(...)"`) is refused rather than passed. An unquoted `$(pip install x)`
+   is read like any other install. So is a floor package whose version is a shell
    variable.
 
 Known limits:
@@ -50,6 +51,10 @@ Known limits:
   at build time is not checked.
 - Floors are checked on direct requirements only. A dependency that pulls a
   floor package in transitively, below its floor, is caught only in a uv.lock.
+- Rule 3 is built to catch mistakes. A Dockerfile written to hide an install
+  (a script file it runs, `eval`, encoded text) can get past it, and so can
+  `ONBUILD RUN`, `uv add`, `pipenv install` and `poetry install`. Rule 2
+  reads `uv.lock`, but not `poetry.lock` or `Pipfile.lock`.
 - Dockerfile heredocs (`RUN <<EOT ... EOT`) are not parsed: a body line that
   looks like an instruction is read as one. That can refuse a Dockerfile that
   is fine, or let a later `FROM` go unchecked by taking it for a stage that a
@@ -330,13 +335,20 @@ def _base_image_problem(raw_image: str, image: str | None) -> str | None:
     )
 
 
-def _arg_defaults(rest: str) -> dict[str, str]:
-    """`ARG A=1 B` -> {"A": "1"}: only declarations that carry a default."""
+def _arg_defaults(rest: str, args: dict[str, str]) -> dict[str, str]:
+    """`ARG A=1 B` -> {"A": "1"}: only declarations that carry a default.
+
+    A default can name an ARG declared before it (`ARG BASE=python:${PY}`),
+    which Docker expands; one this parser cannot expand is kept as written.
+    """
     defaults = {}
     for decl in rest.split():
         name, eq, default = decl.partition("=")
         if eq:
-            defaults[name] = default.strip("\"'")
+            default = default.strip("\"'")
+            if "$" in default:
+                default = _substitute(default, {**args, **defaults}) or default
+            defaults[name] = default
     return defaults
 
 
@@ -372,7 +384,7 @@ def check_dockerfile(path: str, text: str) -> list[Finding]:
         keyword, _, rest = instruction.replace("\t", " ").partition(" ")
         keyword = keyword.upper()
         if keyword == "ARG" and not seen_from:
-            global_args.update(_arg_defaults(rest))
+            global_args.update(_arg_defaults(rest, global_args))
         elif keyword == "FROM":
             seen_from = True
             problem = _from_problem(rest, global_args, stages)
@@ -406,6 +418,13 @@ _BUILDKIT_FLAG = re.compile(r"\s*--[a-z-]+=\S*")
 # A command that matches but is not an install the parser read is refused.
 _LOOSE_INSTALL = re.compile(
     r"(?<![\w.=-])pip[\d.]*\b[^;&|\n]*?(?:^|(?<=[\s\"',\[]))(?:install|sync)(?![\w.-])"
+)
+
+# The same inside one word that was a quoted string (`-c'pip install x'`,
+# `--split-string="pip install x"`): it needs whitespace after `pip`, so
+# `pip-tools` or `PIP=1` do not match.
+_QUOTED_INSTALL = re.compile(
+    r"pip[\d.]*(?:\s+\S+)*?\s+(?:install|sync)(?![\w.-])|pip-sync(?![\w.-])"
 )
 
 # pip's and uv's global options that take a value, as in `pip --cache-dir x install`.
@@ -474,11 +493,28 @@ _VALUE_OPTIONS = {
     "--prerelease",
     "--exclude-newer",
     "--link-mode",
+    "--requirements",
+    "--constraints",
     "--overrides",
+    "--override",
     "--build-constraints",
+    "--build-constraint",
     "-b",
 }
-_FILE_OPTIONS = {"-r", "--requirement", "-c", "--constraint"}
+# Options that name a file of requirements: pip's, and uv's spellings of them.
+_FILE_OPTIONS = {
+    "-r",
+    "--requirement",
+    "--requirements",
+    "-c",
+    "--constraint",
+    "--constraints",
+    "--overrides",
+    "--override",
+    "--build-constraints",
+    "--build-constraint",
+    "-b",
+}
 
 
 class _Unparsed(Exception):
@@ -486,7 +522,11 @@ class _Unparsed(Exception):
 
 
 def _commands(run: str) -> list[list[str]]:
-    """The words of each simple command in a RUN's shell form."""
+    """The words of each simple command in a RUN's shell form.
+
+    A redirect target is kept as a command of its own, so a here-string
+    (`sh <<< "pip install x"`) is still scanned for an install.
+    """
     lexer = shlex.shlex(run.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -506,6 +546,7 @@ def _commands(run: str) -> list[list[str]]:
             current = []
         elif redirect_target:
             redirect_target = False
+            commands.append([token])
         else:
             current.append(token)
     if current:
@@ -579,6 +620,21 @@ def _command_start(words: list[str]) -> int:
     return i
 
 
+def _mentions_install(words: list[str]) -> bool:
+    """Whether words that are not a read install still hold one.
+
+    That is any install form the reader accepts, starting at any word
+    (`timeout 600 pip-sync f`), `pip ... install` across words
+    (`echo pip install x`), or within one word that was a quoted string
+    (`sh -c'pip install x'`).
+    """
+    if any(_install_at(words, k) for k in range(len(words))):
+        return True
+    if _LOOSE_INSTALL.search(" ".join(words)):
+        return True
+    return any(_QUOTED_INSTALL.search(word) for word in words)
+
+
 def install_problems(run: str) -> list[str]:
     """Why a RUN instruction's package installs miss a floor (rule 3).
 
@@ -617,8 +673,10 @@ def install_problems(run: str) -> list[str]:
         found = _install_at(words, start) if start < len(words) else None
         if found is None:
             # `sh -c "pip install x"`, `echo pip install x`, `xargs pip install`
-            unreadable = unreadable or bool(_LOOSE_INSTALL.search(" ".join(words)))
+            unreadable = unreadable or _mentions_install(words)
             continue
+        # A wrapper's words can carry another install: `env -S "pip install x" pip`.
+        unreadable = unreadable or _mentions_install(words[:start])
         args, subcommand = found
         problems.extend(_install_args_problems(words[args:], subcommand))
     if unreadable:

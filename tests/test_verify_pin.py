@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import unittest
 import urllib.error
@@ -109,6 +110,78 @@ class FetchJson(unittest.TestCase):
         ):
             self.assertEqual(v.fetch_json("https://api/x", "tok"), {"status": "behind"})
 
+    def ok(self, body=b'{"status": "behind"}'):
+        response = mock.MagicMock()
+        response.__enter__.return_value = io.BytesIO(body)
+        return response
+
+    def test_token_is_sent_as_a_bearer_header(self):
+        with mock.patch.object(v.urllib.request, "urlopen", return_value=self.ok()) as m:
+            v.fetch_json("https://api/x", "tok")
+        self.assertEqual(m.call_args[0][0].get_header("Authorization"), "Bearer tok")
+        with mock.patch.object(v.urllib.request, "urlopen", return_value=self.ok()) as m:
+            v.fetch_json("https://api/x", "")
+        self.assertIsNone(m.call_args[0][0].get_header("Authorization"))
+
+    def test_rate_limits_are_retried_after_retry_after(self):
+        for code, headers in (
+            (429, {}),
+            (403, {"X-RateLimit-Remaining": "0"}),
+            (403, {"Retry-After": "7"}),
+        ):
+            with self.subTest(code=code, headers=headers):
+                limited = urllib.error.HTTPError("u", code, "x", headers, None)
+                with (
+                    mock.patch.object(
+                        v.urllib.request, "urlopen", side_effect=[limited, self.ok()]
+                    ),
+                    mock.patch.object(v.time, "sleep") as sleep,
+                ):
+                    self.assertEqual(
+                        v.fetch_json("https://api/x", ""), {"status": "behind"}
+                    )
+                sleep.assert_called_once_with(7 if "Retry-After" in headers else 2)
+
+    def test_long_retry_after_is_capped_and_named(self):
+        limited = urllib.error.HTTPError("u", 429, "x", {"Retry-After": "3600"}, None)
+        with (
+            mock.patch.object(v.urllib.request, "urlopen", side_effect=limited),
+            mock.patch.object(v.time, "sleep") as sleep,
+        ):
+            with self.assertRaisesRegex(v.Refused, "rate limit"):
+                v.fetch_json("https://api/x", "")
+        self.assertEqual(sleep.call_args_list, [mock.call(v.MAX_WAIT)] * 2)
+
+    def test_plain_403_is_refused_at_once(self):
+        with mock.patch.object(
+            v.urllib.request, "urlopen", side_effect=self.error(403)
+        ) as m:
+            with self.assertRaisesRegex(v.Refused, "answered 403"):
+                v.fetch_json("https://api/x", "")
+        self.assertEqual(m.call_count, 1)
+
+    def test_errors_while_reading_the_body_are_retried(self):
+        for exc in (
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b""),
+            ConnectionResetError(),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with (
+                    mock.patch.object(
+                        v.urllib.request, "urlopen", side_effect=[exc, self.ok()]
+                    ),
+                    mock.patch.object(v.time, "sleep"),
+                ):
+                    self.assertEqual(
+                        v.fetch_json("https://api/x", ""), {"status": "behind"}
+                    )
+
+    def test_a_non_object_body_is_refused(self):
+        with mock.patch.object(v.urllib.request, "urlopen", return_value=self.ok(b"[]")):
+            with self.assertRaisesRegex(v.Refused, "no JSON object"):
+                v.fetch_json("https://api/x", "")
+
     def test_non_https_url_is_refused(self):
         with mock.patch.object(v.urllib.request, "urlopen") as m:
             with self.assertRaisesRegex(v.Refused, "non-https"):
@@ -129,6 +202,21 @@ class Main(unittest.TestCase):
         code, out = self.run_main({"GITHUB_ACTION_PATH": "/w/_actions/o/r/v1"})
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith("::error::pin o/r@v1"))
+
+    def test_main_passes_the_token_and_api_url(self):
+        env = {
+            "GITHUB_ACTION_PATH": PATH,
+            "GITHUB_API_URL": "https://ghe/api",
+            "GH_TOKEN": "tok",
+        }
+        with mock.patch.object(
+            v, "fetch_json", return_value={"status": "identical"}
+        ) as f:
+            code, _ = self.run_main(env)
+        self.assertEqual(code, 0)
+        f.assert_called_once_with(
+            f"https://ghe/api/repos/Zipstack/pq-tls-check/compare/main...{SHA}", "tok"
+        )
 
     def test_local_run_passes(self):
         code, out = self.run_main({"GITHUB_ACTION_PATH": "/w/repo/repo"})

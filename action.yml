@@ -4,12 +4,12 @@ description: >-
   cannot negotiate hybrid post-quantum TLS.
 inputs:
   root:
-    description: Directory to check, relative to the workspace. Must be a git work tree.
+    description: Directory to check, relative to the workspace. Must be inside a git work tree.
     default: .
   floors:
     description: >-
       Extra or replacement dependency floors, NAME=VERSION, split by commas or
-      newlines. Empty keeps the defaults.
+      newlines. A default floor can be raised, not lowered. Empty keeps the defaults.
     default: ""
 runs:
   using: composite

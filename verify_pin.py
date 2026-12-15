@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Refuse to run unless this action was pinned to a full commit SHA on main.
 
-A caller writes `uses: Zipstack/pq-tls-check@<sha>`. GitHub resolves that SHA
-in the whole fork network, so a commit pushed to any fork of this repository
-can be named as if it were ours (an "impostor commit"). This step asks the
-GitHub API whether the pinned commit is on this repository's main branch and
-stops the job if it is not, or if the answer cannot be had.
+This catches a pin made by mistake: a tag or branch (which can be moved), a
+short SHA, or a commit that is not on this repository's main branch, such as
+the head of an unmerged pull request. It asks the GitHub API whether the
+pinned commit is on main, and stops the job if it is not or if the API cannot
+answer.
+
+It cannot stop a malicious pin. GitHub runs the action.yml and this file from
+the pinned commit, so a commit pushed to a fork of this repository brings its
+own copies and can leave this check out. Only the calling repository can
+defend against that, by reviewing each pin change against this repository's
+main branch.
 
 A local `uses: ./` (this repository's own CI) runs from the checkout, has no
 pin, and is not checked.
@@ -15,6 +21,7 @@ Exit status: 0 verified or local, 1 refused.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -28,6 +35,7 @@ from pathlib import PurePath
 SHA = re.compile(r"[0-9a-f]{40}")
 BRANCH = "main"
 ATTEMPTS = 3
+MAX_WAIT = 20  # seconds; a longer Retry-After is cut to this
 
 
 class Refused(Exception):
@@ -46,8 +54,24 @@ def pinned_ref(action_path: str) -> tuple[str, str, str] | None:
     return rest[0], rest[1], rest[2]
 
 
+def _rate_limited(exc: urllib.error.HTTPError) -> bool:
+    headers = exc.headers or {}
+    return exc.code == 429 or (
+        exc.code == 403
+        and (headers.get("Retry-After") or headers.get("X-RateLimit-Remaining") == "0")
+    )
+
+
+def _wait(exc: urllib.error.HTTPError | None, attempt: int) -> float:
+    """Seconds before the next attempt: Retry-After if given, capped."""
+    retry_after = exc.headers.get("Retry-After") if exc and exc.headers else None
+    if retry_after and retry_after.isdigit():
+        return min(int(retry_after), MAX_WAIT)
+    return 2**attempt
+
+
 def fetch_json(url: str, token: str) -> dict:
-    """GET url from the GitHub API, retrying transient failures."""
+    """GET a JSON object from the GitHub API, retrying transient failures."""
     if not url.startswith("https://"):
         raise Refused(f"refusing a non-https API URL: {url}")
     request = urllib.request.Request(url)  # noqa: S310 - https checked above
@@ -56,17 +80,27 @@ def fetch_json(url: str, token: str) -> dict:
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     for attempt in range(1, ATTEMPTS + 1):
+        http_error = None
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - https
-                return json.load(response)
+            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+                data = json.load(response)
+            if not isinstance(data, dict):
+                raise Refused(f"GitHub API returned no JSON object for {url}")
+            return data
         except urllib.error.HTTPError as exc:
-            if exc.code < 500 and exc.code != 429:
+            if _rate_limited(exc):
+                last = f"GitHub API rate limit hit ({exc.code}); re-run the job later"
+            elif exc.code >= 500:
+                last = f"GitHub API answered {exc.code}"
+            else:
                 raise Refused(f"GitHub API answered {exc.code} for {url}") from exc
-            last = f"GitHub API answered {exc.code}"
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last = f"GitHub API call failed: {exc}"
+            http_error = exc
+        # A dropped connection can surface while the body is read, outside the
+        # URLError wrapping urlopen does for the request itself.
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            last = f"GitHub API call failed: {exc!r}"
         if attempt < ATTEMPTS:
-            time.sleep(2**attempt)
+            time.sleep(_wait(http_error, attempt))
     raise Refused(f"{last} for {url} after {ATTEMPTS} attempts")
 
 
@@ -74,7 +108,7 @@ def verify(
     action_path: str,
     api_url: str,
     token: str,
-    fetch: Callable[[str, str], dict] = fetch_json,
+    fetch: Callable[[str, str], dict] | None = None,
 ) -> str:
     """Return what was verified; raise Refused when the pin is not acceptable."""
     pin = pinned_ref(action_path)
@@ -87,7 +121,7 @@ def verify(
             "can be moved; pin a 40-character commit SHA from main."
         )
     url = f"{api_url.rstrip('/')}/repos/{owner}/{repo}/compare/{BRANCH}...{ref}"
-    status = fetch(url, token).get("status")
+    status = (fetch or fetch_json)(url, token).get("status")
     # main...sha is "behind" or "identical" exactly when sha is on main.
     if status not in ("behind", "identical"):
         raise Refused(

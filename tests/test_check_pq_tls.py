@@ -385,6 +385,8 @@ class RequirementsTxt(unittest.TestCase):
             ("dev-requirements.txt", True),
             ("constraints.txt", True),
             ("build_constraints.txt", True),
+            ("prod.requirements.txt", True),
+            ("requirements.dev.txt", True),
             ("myrequirements.txt", False),
             ("requirements_txt", False),
         ):
@@ -408,6 +410,15 @@ class RunInstalls(unittest.TestCase):
             "/opt/venv/bin/pip install grpcio==1.82",
             "PIP_NO_CACHE_DIR=1 sudo pip3 install grpcio==1.82",
             "echo $(pip install grpcio==1.82)",
+            "--mount=type=cache,target=/root/.cache pip install grpcio==1.82",
+            "--mount=type=cache,target=/c --network=host uv pip install grpcio==1.82",
+            "if true; then pip install grpcio==1.82; fi",
+            "for x in a; do pip install grpcio==1.82; done",
+            "env -i PIP_NO_CACHE_DIR=1 pip install grpcio==1.82",
+            '["pip", "install", "grpcio==1.82"]',
+            "pip install \"grpcio==1.82; python_version>'3.8'\"",
+            "pip install grpcio>=1.83",  # unquoted: `>` is a redirect
+            "pip install > /tmp/log grpcio==1.82",  # a redirect does not end it
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
@@ -420,9 +431,8 @@ class RunInstalls(unittest.TestCase):
             "pip install --upgrade pip setuptools",
             "pip install -e . && pip install ./wheels/grpcio-1.0.whl",
             "pip install $EXTRA_PACKAGES",
-            "pip install --index-url https://mirror/simple grpcio>=1.83",
+            "pip install --index-url https://mirror/simple 'grpcio>=1.83'",
             "pip download grpcio==1.0",
-            "echo pip install grpcio==1.0",
             "pip list | grep grpcio",
             "INSTALLER=pip install grpcio==1.0",
         ):
@@ -434,16 +444,34 @@ class RunInstalls(unittest.TestCase):
             ("pip install -r requirements.txt", False),
             ("pip install -r docker/dev-requirements.txt", False),
             ("pip install --requirement=requirements/prod.txt", True),
-            ("pip install -c constraints.txt grpcio>=1.83", False),
+            ("pip install -c constraints.txt 'grpcio>=1.83'", False),
             ("pip install -r reqs.txt", True),
-            ("uv pip install --constraint pins.txt grpcio>=1.83", True),
+            ("uv pip install --constraint pins.txt 'grpcio>=1.83'", True),
             ("pip install -r $REQS", False),
+            ("uv pip install --system -r pyproject.toml", False),
+            ("opentelemetry-bootstrap -a requirements | uv pip install -r -", False),
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
                 self.assertEqual(len(problems), int(bad), problems)
                 if bad:
                     self.assertIn("which this check does not read", problems[0])
+
+    def test_an_install_it_cannot_read_is_refused(self):
+        for run in (
+            "echo pip install grpcio==1.83",
+            "xargs pip install < pins",
+            "uv run pip install grpcio==1.83",
+        ):
+            with self.subTest(run=run):
+                problems = self.problems(run)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("in a form this check cannot read", problems[0])
+
+    def test_an_unsplittable_run_is_refused_only_if_it_installs(self):
+        self.assertIn("cannot split", self.problems("pip install 'grpcio")[0])
+        self.assertEqual(self.problems("echo 'unbalanced"), [])
+        self.assertIn("exec-form", self.problems('["pip", 1]')[0])
 
     def test_a_value_option_does_not_eat_a_package(self):
         self.assertEqual(
@@ -461,6 +489,12 @@ class RunInstalls(unittest.TestCase):
             "RUN pip install \\\n    grpcio==1.82.0\n",
         )
         self.assertEqual([f.line for f in findings], [3])
+        findings = c.check_dockerfile(
+            "Dockerfile",
+            "FROM python:3.12-slim-trixie\n"
+            "RUN --mount=type=cache,target=/root/.cache pip install grpcio==1.82\n",
+        )
+        self.assertEqual([f.line for f in findings], [2])
 
 
 class Floors(unittest.TestCase):
@@ -475,8 +509,21 @@ class Floors(unittest.TestCase):
         )
         self.assertEqual(c.parse_floors(""), {})
 
+    def test_a_default_floor_can_be_raised_not_lowered(self):
+        self.assertEqual(c.parse_floors("grpcio=1.83")["grpcio"][0], "1.83")
+        with self.assertRaisesRegex(c.CheckError, "below the built-in floor"):
+            c.parse_floors("grpcio=1.82")
+
     def test_bad_entries_are_errors(self):
-        for text in ("grpcio", "grpcio>=1.83", "=1.0", "grpcio=", "grpcio=abc", "a b=1"):
+        for text in (
+            "grpcio",
+            "grpcio>=1.83",
+            "=1.0",
+            "grpcio=",
+            "grpcio=abc",
+            "a b=1",
+            "grpcio=1.90junk",
+        ):
             with self.subTest(text=text), self.assertRaises(c.CheckError):
                 c.parse_floors(text)
 
@@ -553,6 +600,16 @@ class Tree(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertIn("cannot read", findings[0].message)
 
+    def test_paths_are_named_from_the_repository_top(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "svc").mkdir()
+            (root / "svc" / "Dockerfile").write_text("FROM python:3.12-slim\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            findings, _ = c.check_tree(root / "svc")
+            self.assertEqual([f.path for f in findings], ["svc/Dockerfile"])
+
     def test_check_tree_and_main(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -573,13 +630,14 @@ class Tree(unittest.TestCase):
 
             (root / "docker" / "app.Dockerfile").write_text("FROM python:3.12.9-slim\n")
             (root / "untracked.Dockerfile").write_text("FROM python:3.11\n")
-            (root / "uv.lock").unlink()  # tracked but deleted: skipped
+            (root / "uv.lock").unlink()  # tracked but missing: a finding
             (root / "tool" / "requirements.txt").write_text("psycopg2-binary<2.9.10\n")
             findings, checked = c.check_tree(root)
             self.assertEqual(
                 [f.path for f in findings],
-                ["docker/app.Dockerfile", "tool/requirements.txt"],
+                ["docker/app.Dockerfile", "tool/requirements.txt", "uv.lock"],
             )
+            self.assertIn("missing from the work tree", findings[2].message)
             self.assertEqual(checked, 3)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

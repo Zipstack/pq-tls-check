@@ -10,11 +10,13 @@ TLS (the `X25519MLKEM768` key exchange):
 2. Packages that bundle their own TLS library must stay at or above the first
    release that offers the hybrid group: `psycopg2-binary` 2.9.11 and `grpcio`
    1.83. Locked versions in `uv.lock` are checked, and so are direct
-   requirements in `pyproject.toml`, `requirements*.txt`,
-   `*-requirements.txt` and `constraints*.txt`.
+   requirements in `pyproject.toml` and in any `.txt` file whose name has
+   `requirements` or `constraints` as a word split off by `-`, `_` or `.`
+   (`requirements.txt`, `requirements-dev.txt`, `dev_requirements.txt`,
+   `constraints.txt`).
 3. A Dockerfile `RUN pip install` / `uv pip install` / `python -m pip install`
-   is held to the same floors, and any `-r` or `-c` file it reads must have a
-   name rule 2 checks.
+   is held to the same floors, and any `-r` or `-c` file it reads must be one
+   rule 2 checks. An install the check finds but cannot read is refused.
 
 `check_pq_tls.py` documents each rule and its known limits. It uses only the
 Python standard library.
@@ -46,19 +48,22 @@ Inputs:
 | Input | Default | Meaning |
 |---|---|---|
 | `root` | `.` | Directory to check, relative to the workspace. It must be inside a git work tree: only files git tracks are read. |
-| `floors` | empty | `NAME=VERSION` pairs, split by commas or newlines, that add a floor or replace a default one. |
+| `floors` | empty | `NAME=VERSION` pairs, split by commas or newlines, that add a floor or raise a default one. A default floor cannot be lowered. |
 
 The action needs Python 3.11 or later on the runner and `git`.
 
 ## Security
 
-- **Pin a full commit SHA.** The action refuses to run from a tag or a branch,
-  because those can be moved to other code.
-- **The SHA must be on `main`.** GitHub resolves a SHA anywhere in the fork
-  network, so a commit pushed to a fork can be named as if it were ours. The
-  first step asks the GitHub API whether the pinned commit is on this
-  repository's `main` and stops the job if it is not, or if the API cannot
-  answer.
+- **Pin a full commit SHA from `main`.** The action's first step refuses a tag
+  or branch pin, a short SHA, and a commit that is not on this repository's
+  `main` (for example an unmerged pull request's head), and fails closed if
+  the GitHub API cannot answer.
+- **That step catches mistakes, not attacks.** GitHub runs the `action.yml`
+  and scripts of the pinned commit, and resolves a SHA anywhere in the fork
+  network. A commit pushed to a fork can therefore be pinned as if it were
+  ours and simply leave the check out. The defence is in the calling
+  repository: review every change to the pin, and confirm the new SHA is on
+  this repository's `main`.
 - **No secrets.** The action reads the repository and calls the GitHub API
   with the job's own `github.token`, read-only. Do not pass it secrets, and
   give the calling job `permissions: contents: read`.
@@ -78,8 +83,9 @@ python3 -m unittest discover -s tests
 ruff check . && ruff format --check .
 ```
 
-CI runs the unit tests on Python 3.11 to 3.13 and runs the action itself
-(`uses: ./`) against a fixture that must pass and one that must fail.
+CI runs the unit tests on Python 3.11 to 3.13, ruff at a pinned version, and
+the action itself (`uses: ./`) against a fixture that must pass and one per
+rule that must fail.
 
 Never commit `.env` files, keys or credentials: this repository is public, and
 a pushed commit stays reachable after its branch is deleted.

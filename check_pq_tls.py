@@ -43,13 +43,12 @@ Known limits:
   `RUN` install argument that is a path, a URL or a whole shell variable
   (`$PACKAGES`): a local package's own `pyproject.toml` is checked by rule 2
   when git tracks it.
-- A `-r` file named through a command substitution is refused unless a `/`
-  follows the last substitution (`"$(pwd)/requirements.txt"`); the name after
-  it is checked.
-- An install from stdin (`-r -`) or from a file whose name is a variable is
-  not checked (ANSI-C quoting, `$'deps.txt'`, reads as one), and a
-  `-r` file is checked only when git tracks it: one written during the build
-  passes on its name alone.
+- A `-r` path must be written out, after at most one `$(pwd)/`, `` `pwd`/ ``,
+  `$VAR/` or `${VAR}/`: any other substitution or variable is refused. The
+  directory such a prefix names is not checked, only the file name after it.
+- An install from stdin (`-r -`) is not checked, and a `-r` file is checked
+  only when git tracks it: one written during the build passes on its name
+  alone.
 - A `pyproject.toml` is read for `[project]`, `[dependency-groups]`,
   `[tool.uv]` and Poetry's tables; other tools' tables (such as
   `[tool.pdm.dev-dependencies]`) are not.
@@ -835,23 +834,33 @@ def _install_args_problems(
     return problems
 
 
+# A `-r`/`-c` path is read only when it is plain, after at most one of these.
+_PATH_PREFIX = re.compile(
+    r"(\$\(pwd\)|`pwd`|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})/"
+)
+# `$`: a variable, `$(...)` or `$'...'`; `(`: `<(...)`; `{`: `{a,b}` expansion.
+_UNREAD_PATH_CHARS = frozenset("$`({")
+
+
 def _install_file_problem(option: str, path: str, source: str = "RUN") -> list[str]:
-    """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it."""
-    rest = path
-    if "$(" in path or "`" in path:
-        # Only a substitution followed by `/` (`$(pwd)/x.txt`) is allowed:
-        # the name after it is checked below. Anywhere else, or when one is
-        # left open (shlex splits `"$(cat "a b")"` at the space), what the
-        # path names is unknown.
-        rest = path[max(path.rfind(")"), path.rfind("`")) + 1 :]
-        if not rest.startswith("/") or "$(" in rest:
-            return [
-                f"{source} installs from '{path}' ({option}), a command "
-                "substitution, which this check does not read: name the file."
-            ]
+    """A `-r`/`-c` file must have a name rule 2 reads, or nothing checks it.
+
+    The path is an allowlist: plain text, after at most one `$(pwd)/`,
+    `` `pwd`/ ``, `$VAR/` or `${VAR}/`. Anything else the shell expands (a
+    substitution, a variable name, `${X:-...}`, ANSI-C quoting, `{a,b}`) is
+    refused, so no shell syntax has to be parsed to know what file the name is.
+    """
+    if path == "-":
+        return []  # stdin: see Known limits
+    prefix = _PATH_PREFIX.match(path)
+    rest = path[prefix.end() :] if prefix else path
+    if not rest or not _UNREAD_PATH_CHARS.isdisjoint(rest):
+        return [
+            f"{source} installs from '{path}' ({option}), a path built from a "
+            "substitution, variable or brace expansion, which this check does not "
+            "read: write the path out, after at most one `$(pwd)/` or `$VAR/`."
+        ]
     name = os.path.basename(rest)
-    if path == "-" or "$" in name:
-        return []  # stdin or a variable name: see Known limits
     if name == "pyproject.toml" or REQUIREMENTS_NAME.search(name):
         return []  # a file rule 2 reads
     return [

@@ -450,7 +450,8 @@ class RequirementsTxt(unittest.TestCase):
             ("-r requirements-base.txt", False),
             ("-r requirements-base.txt  # grpcio==1.82", False),
             ("--constraint constraints.txt", False),
-            ("-r $BASE", False),
+            ("-r $BASE", True),  # a variable
+            ("-r ${DIR}/requirements-base.txt", False),
             ("-e .", False),
         ):
             with self.subTest(line=line):
@@ -590,71 +591,88 @@ class RunInstalls(unittest.TestCase):
                 self.assertEqual(self.problems(run), [])
 
     def test_install_files_must_have_a_name_rule_2_reads(self):
-        for run, bad in (
-            ("pip install -r requirements.txt", False),
-            ("pip install -r docker/dev-requirements.txt", False),
-            ("pip install --requirement=requirements/prod.txt", True),
-            ("pip install -c constraints.txt 'grpcio>=1.83'", False),
-            ("pip install -r reqs.txt", True),
-            ("uv pip install --constraint pins.txt 'grpcio>=1.83'", True),
-            ("pip install -r $REQS", False),
-            ("uv pip install --system -r pyproject.toml", False),
-            ("opentelemetry-bootstrap -a requirements | uv pip install -r -", False),
-            ("pip install -Ur deps.txt", True),
-            ("pip install -qr deps.txt", True),
-            ("pip install -rdeps.txt", True),
-            ("pip install -qc pins.txt 'grpcio>=1.83'", True),
-            ("pip install --requirem deps.in", True),
-            ("pip install --constr=pins.txt", True),
-            ("uv pip install --requirements deps.in", True),  # uv's spellings
-            ("uv pip install --constraints=pins.txt 'grpcio>=1.83'", True),
-            ("uv pip install -r requirements.txt --overrides overrides.txt", True),
-            ("uv pip install -r requirements.txt --build-constraint bc.txt", True),
-            ("uv pip install -r requirements.txt --override pins.txt", True),
-            ("uv pip install -r requirements.txt --build-constraints bc.txt", True),
-            ("uv pip install -r requirements.txt -bbc.txt", True),
-            ("uv pip install -r requirements.txt -b bc.txt", True),
-            ("pip install -r <(echo grpcio==1.82)", True),  # a process substitution
-            ("uv pip sync <(echo grpcio==1.82)", True),
-            ("pip install -r 2 >/dev/null", True),  # bash passes the file `2`
-            ("pip install -r $(echo deps.txt)", True),  # a command substitution
-            ('pip install --requirement="$(ls requirements.txt)"', True),
-            ("pip install -r $REQS_FILE", False),  # a variable: see Known limits
-            ('pip install -r "`ls requirements.txt`"', True),
-            ('pip install -r "requirements-$(uname -m).txt"', True),
-            ('pip install -r "requirements-`uname -m`.txt"', True),
-            ('pip install -r "$(pwd)/requirements.txt"', False),  # the name is read
-            ('pip install -r "$(pwd)/deps.lst"', True),
-            ('pip install -c "`pwd`/pins.lst"', True),
-            ('pip install -r "$(cat /app/reqlist)"', True),  # a `/` inside
-            ('pip install -r "$(echo dev-)requirements.txt"', True),
-            ('pip install -r "$(echo a)b/requirements.txt"', True),
-            ('pip install -r "/app/$(cat "/x/req list")"', True),  # split by shlex
-            ('pip install -r "$(pwd)/$(cat "/x/a b")"', True),
-            ('pip install -r "/app/$(cat "/x/requirements.txt x")"', True),
-            ('pip install -c "/app/$(cat "/x/a b")"', True),
-            ('pip install -r "$PWD/deps.lst"', True),  # a variable directory
-            ("pip install -r ${APP}/deps.lst", True),
-            ("pip install -r ${APP}/requirements.txt", False),
-            ('pip install -r "$(pwd)/$REQS"', False),  # a variable name
-            ('uv pip sync "$(ls /src/*.in)"', True),
-            ('pip install --requirement="$(find /src -name requirements.txt)"', True),
-            ('pip install -r "$(dirname $0)/x/requirements.txt"', False),
-            ('pip install -r "`pwd`/requirements.txt"', False),
-            ("uv pip install --requirements requirements.txt", False),
-            ("uv pip install -r requirements.txt --overrides constraints.txt", False),
-            ("uv pip install --system -qr deps.txt", True),
-            ("pip install -Ur requirements.txt", False),
-            ("uv pip sync deps.in", True),
-            ("uv pip sync requirements.txt", False),
-            ("pip-sync deps.txt", True),
-            ("pip-sync requirements.txt dev-requirements.txt", False),
+        NAME = "name it requirements.txt"
+        SHELL = "a substitution, variable or brace expansion"
+        for run, text in (
+            ("pip install -r requirements.txt", None),
+            ("pip install -r docker/dev-requirements.txt", None),
+            ("pip install --requirement=requirements/prod.txt", NAME),
+            ("pip install -c constraints.txt 'grpcio>=1.83'", None),
+            ("pip install -r reqs.txt", NAME),
+            ("uv pip install --constraint pins.txt 'grpcio>=1.83'", NAME),
+            ("pip install -r $REQS", SHELL),
+            ("uv pip install --system -r pyproject.toml", None),
+            ("opentelemetry-bootstrap -a requirements | uv pip install -r -", None),
+            ("pip install -Ur deps.txt", NAME),
+            ("pip install -qr deps.txt", NAME),
+            ("pip install -rdeps.txt", NAME),
+            ("pip install -qc pins.txt 'grpcio>=1.83'", NAME),
+            ("pip install --requirem deps.in", NAME),
+            ("pip install --constr=pins.txt", NAME),
+            ("uv pip install --requirements deps.in", NAME),  # uv's spellings
+            ("uv pip install --constraints=pins.txt 'grpcio>=1.83'", NAME),
+            ("uv pip install -r requirements.txt --overrides overrides.txt", NAME),
+            ("uv pip install -r requirements.txt --build-constraint bc.txt", NAME),
+            ("uv pip install -r requirements.txt --override pins.txt", NAME),
+            ("uv pip install -r requirements.txt --build-constraints bc.txt", NAME),
+            ("uv pip install -r requirements.txt -bbc.txt", NAME),
+            ("uv pip install -r requirements.txt -b bc.txt", NAME),
+            ("pip install -r <(echo grpcio==1.82)", SHELL),  # a process substitution
+            ("uv pip sync <(echo grpcio==1.82)", SHELL),
+            ("pip install -r 2 >/dev/null", NAME),  # bash passes the file `2`
+            ("pip install -r $(echo deps.txt)", SHELL),  # a command substitution
+            ('pip install --requirement="$(ls requirements.txt)"', SHELL),
+            ("pip install -r $REQS_FILE", SHELL),  # a variable
+            ('pip install -r "`ls requirements.txt`"', SHELL),
+            ('pip install -r "requirements-$(uname -m).txt"', SHELL),
+            ('pip install -r "requirements-`uname -m`.txt"', SHELL),
+            ('pip install -r "$(pwd)/requirements.txt"', None),  # the name is read
+            ('pip install -r "$(pwd)/deps.lst"', NAME),
+            ('pip install -c "`pwd`/pins.lst"', NAME),
+            ('pip install -r "$(cat /app/reqlist)"', SHELL),  # a `/` inside
+            ('pip install -r "$(echo dev-)requirements.txt"', SHELL),
+            ('pip install -r "$(echo a)b/requirements.txt"', SHELL),
+            ('pip install -r "/app/$(cat "/x/req list")"', SHELL),  # split by shlex
+            ('pip install -r "$(pwd)/$(cat "/x/a b")"', SHELL),
+            ('pip install -r "/app/$(cat "/x/requirements.txt x")"', SHELL),
+            ('pip install -c "/app/$(cat "/x/a b")"', SHELL),
+            ('pip install -r "$PWD/deps.lst"', NAME),  # a variable directory
+            ("pip install -r ${APP}/deps.lst", NAME),
+            ("pip install -r ${APP}/requirements.txt", None),
+            ('pip install -r "$(pwd)/$REQS"', SHELL),  # a variable name
+            ('uv pip sync "$(ls /src/*.in)"', SHELL),
+            ('pip install --requirement="$(find /src -name requirements.txt)"', SHELL),
+            ('pip install -r "$(dirname $0)/x/requirements.txt"', SHELL),
+            ('pip install -r "`pwd`/requirements.txt"', None),
+            ("uv pip install --requirements requirements.txt", None),
+            ("uv pip install -r requirements.txt --overrides constraints.txt", None),
+            ("uv pip install --system -qr deps.txt", NAME),
+            ("pip install -Ur requirements.txt", None),
+            ("uv pip sync deps.in", NAME),
+            ("uv pip sync requirements.txt", None),
+            ("pip-sync deps.txt", NAME),
+            ("pip-sync requirements.txt dev-requirements.txt", None),
+            # only `$(pwd)/`, `pwd`/, `$VAR/` or `${VAR}/` may come before the path
+            ("pip install -r $HOME/app/requirements.txt", None),
+            ("pip install -r $A/$B/requirements.txt", SHELL),
+            ('pip install -r "/x/$(pwd)/requirements.txt"', SHELL),  # only first
+            ('pip install -r "${X:-/a}/requirements.txt"', SHELL),
+            ('pip install -r "`cat /x`/requirements.txt"', SHELL),
+            ('pip install -r "$(pwd)/"', SHELL),
+            ("pip install -r ${REQS:-/app/requirements.txt}", SHELL),
+            ('pip install -r "/app/${X:-"/a/requirements.txt --pre"}"', SHELL),
+            ('pip install -r "/app/`/bin/cat "/x/requirements.txt --pre"`"', SHELL),
+            ('pip install -r "$(pwd)/$X.lst"', SHELL),
+            ("pip install -r ${X}.in", SHELL),
+            ("pip install -r $'deps.txt'", SHELL),  # ANSI-C quoting
+            ("pip install -r /app/$'requirements.txt'", SHELL),
+            ("pip install -r {deps,requirements}.txt", SHELL),  # brace expansion
         ):
             with self.subTest(run=run):
                 problems = self.problems(run)
-                self.assertEqual(len(problems), int(bad), problems)
-                if bad:
-                    self.assertIn("which this check does not read", problems[0])
+                self.assertEqual(len(problems), int(text is not None), problems)
+                if text is not None:
+                    self.assertIn(text, problems[0])
 
     def test_an_install_it_cannot_read_is_refused(self):
         for run in (

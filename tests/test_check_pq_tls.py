@@ -508,6 +508,9 @@ class RequirementsTxt(unittest.TestCase):
             ("prod.requirements.txt", True),
             ("requirements.dev.txt", True),
             ("myrequirements.txt", False),
+            ("requirements2.txt", True),
+            ("requirementsdev.txt", True),
+            ("constraints-2.txt", True),
             ("requirements_txt", False),
         ):
             with self.subTest(name=name):

@@ -131,7 +131,9 @@ NOT_DOCKERFILE_SUFFIXES = (
     ".py",
     ".sh",
 )
-REQUIREMENTS_NAME = re.compile(r"(^|[._-])(requirements|constraints)([._-].*)?\.txt$")
+# A separator is needed only before the word (`myrequirements.txt` is not one),
+# so `requirements2.txt` and `requirementsdev.txt` are read, as before.
+REQUIREMENTS_NAME = re.compile(r"(^|[._-])(requirements|constraints)[^/]*\.txt$")
 LOWER_BOUND_OPS = {">=", ">", "==", "===", "~="}
 
 

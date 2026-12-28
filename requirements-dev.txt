@@ -1,2 +1,2 @@
 # Development tools. CI installs these; Dependabot keeps them current.
-ruff==0.16.9
+ruff==0.17.8

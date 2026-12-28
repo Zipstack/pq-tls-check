@@ -1,0 +1,31 @@
+name: PQ TLS check
+description: >-
+  Fail when a Python base image or a TLS-bundling dependency in the repository
+  cannot negotiate hybrid post-quantum TLS.
+inputs:
+  root:
+    description: Directory to check, relative to the workspace. Must be inside a git work tree.
+    default: .
+  floors:
+    description: >-
+      Extra or raised dependency floors, NAME=VERSION, split by commas or
+      newlines. A default floor can be raised, not lowered. Empty keeps the defaults.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Verify this action's pin
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 11) and "::error::python3 3.11 or later is required")'
+        python3 "$GITHUB_ACTION_PATH/verify_pin.py"
+    - name: Check base images and dependency floors
+      shell: bash
+      env:
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_FLOORS: ${{ inputs.floors }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/check_pq_tls.py" \
+          --root "$GITHUB_WORKSPACE/$INPUT_ROOT" --floors "$INPUT_FLOORS"
